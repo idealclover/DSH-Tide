@@ -1,0 +1,9 @@
+name: dsh_client
+description: DSH-Tide protocol subset of dsh-Go, AGPL-3.0. See ../NOTICE.md.
+publish_to: none
+version: 0.1.0
+environment:
+  sdk: ^3.9.0
+dependencies:
+  characters: ^1.4.0
+  crypto: ^3.0.6

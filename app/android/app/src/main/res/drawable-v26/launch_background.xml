@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Load the adaptive drawable itself. A bitmap cannot decode adaptive-icon XML. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@android:color/white" />
+    <item android:width="64dp" android:height="64dp"
+        android:gravity="center" android:drawable="@mipmap/ic_launcher" />
+</layer-list>

@@ -1,0 +1,41 @@
+{
+  "name": "dsh-tide",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "description": "潮信 · 管理 DSH Remote 的手机连接与 Together 引擎",
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "icon.svg",
+    "locale/*.json",
+    "downloads",
+    "cordis.patch.yml",
+    "LICENSE",
+    "NOTICES.md",
+    "links.js",
+    "mobile.js",
+    "attachments.js"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  }
+}

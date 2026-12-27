@@ -1,0 +1,15 @@
+.DS_Store
+*.log
+.dart_tool/
+build/
+dist/
+*.jks
+*.keystore
+*.mobileprovision
+*.p12
+.idea/
+*.iml
+.scratch/
+plugin/downloads/*.apk
+.signing/
+plugin/downloads/*.zip
