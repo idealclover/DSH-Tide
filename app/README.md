@@ -1,6 +1,6 @@
 # 潮信 · DSH-Tide 0.6.0
 
-[应用入口](lib/main.dart) · [构建说明](../README.md) · [同级协议库](../packages/)
+[应用入口](lib/main.dart) · [构建说明](../docs/guide.md#从源码运行) · [同级协议库](../packages/)
 
 首页通过 [Desk](lib/desk.dart) 订阅主机事件。[分页目录](lib/catalog.dart) 每次获取最多 30 条会话。[模型面板](lib/models_sheet.dart) 按助手读取可用模型。[布局与助手筛选](lib/adaptive.dart) 根据可用宽度和铰链信息在单栏与左右分栏间切换。列表筛选只改变可见会话，输入框的助手选择才影响执行者。详情页通过 [tools_view.dart](lib/tools_view.dart) 汇总工具过程。
 

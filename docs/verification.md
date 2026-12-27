@@ -58,7 +58,7 @@
 ## 复现
 
 1. 在 [app](../app/) 执行 `flutter pub get`、`dart analyze`、`flutter test`。静态检查无问题，83 项测试通过。
-2. 按[构建说明](../README.md)打包。从工程根目录运行 `TIDE_DISTRIBUTION=1 node --test tools/plugin.test.mjs`。16 项测试包括分发文件比对。
+2. 按[构建说明](guide.md#android-和完整插件包)打包。从工程根目录运行 `TIDE_DISTRIBUTION=1 node --test tools/plugin.test.mjs`。16 项测试包括分发文件比对。
 3. 使用 macOS DSH Desktop 的 dsh 启动器时，在 app 中执行 `dart tool/host_smoke.dart --plugin`。如需核对完整接入，设置 `TIDE_TEST_TOGETHER` 和 `TIDE_TEST_REMOTE`，各自指向本机已安装的插件目录。脚本将 DSH 和 Remote 存储指向专用临时目录，使用本地回环地址，结束后清理。
 4. 原生数据测试使用专门的测试入口 `flutter run -t tool/rtc_smoke.dart`，在独立模拟器执行。交付包使用 [lib/main.dart](../app/lib/main.dart)。
 
