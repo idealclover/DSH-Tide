@@ -31,6 +31,8 @@
 
 https://github.com/user-attachments/assets/8005e5a9-1fc9-40cf-a61c-014f2d7bafe4
 
+<p align="center"><a href="https://cdn.idealclover.cn/projects/dsh-tide/production/tide-16x9-58ae0d0db14f.mp4">备用播放地址 · 1080p</a></p>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/answer-night.png">
