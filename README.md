@@ -1,8 +1,10 @@
 <h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/header-night.png">
-    <img src="docs/readme/header-day.png" width="100%" alt="潮信 · DSH-Tide — 手机连 DSH，DSH 连一切。">
-  </picture>
+  <a href="#46-秒看潮信" title="观看 46 秒宣传片">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/readme/header-night.png">
+      <img src="docs/readme/header-day.png" width="100%" alt="潮信 · DSH-Tide — 手机连 DSH，DSH 连一切。">
+    </picture>
+  </a>
 </h1>
 
 <p align="center">
@@ -11,6 +13,7 @@
 </p>
 
 <p align="center">
+  <a href="#46-秒看潮信">观看宣传片</a> ·
   <a href="#快速上手">快速上手</a> ·
   <a href="docs/guide.md">使用指南</a> ·
   <a href="docs/architecture.md">工作原理</a> ·
@@ -23,6 +26,10 @@
 - 用 DSH 0.4 [全文搜索](docs/guide.md#全文搜索)找回以前的提问和回复。索引留在电脑上，手机按需读取命中片段。
 - 在手机上新建会话、收发图片和文件。已读状态与电脑同步。
 - 在电脑上配置好 [DSH Together](https://github.com/shkzhang/dsh-together) 后，可在原会话里切换 Codex、Antigravity CLI 等 Agent，并选择对应的模型。助手提供额度时，点「默认模型」旁的圆环就能查看剩余额度。
+
+## 46 秒看潮信
+
+https://github.com/user-attachments/assets/8005e5a9-1fc9-40cf-a61c-014f2d7bafe4
 
 <p align="center">
   <picture>
