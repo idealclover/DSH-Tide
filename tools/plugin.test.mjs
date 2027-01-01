@@ -5,7 +5,7 @@ import vm from 'node:vm'
 import http from 'node:http'
 import { apply } from '../plugin/index.js'
 
-function client({ extra = false, previous = false } = {}) {
+function client({ extra = false, previous = false, clipboard } = {}) {
   const endpoints = ['tideMobile/attachment', 'tideMobile/models', 'tideMobile/page', ...(extra ? ['unrelated/write'] : [])]
   let granted = previous ? [{ packageName: 'dsh-tide', endpoints: endpoints.slice(1) }] : []
   const manual = []
@@ -20,6 +20,7 @@ function client({ extra = false, previous = false } = {}) {
     current,
     installs = 0
   vm.runInNewContext(fs.readFileSync(new URL('../plugin/client.js', import.meta.url), 'utf8'), {
+    navigator: { clipboard },
     window: {
       __ModuleLoader__: {
         load(entry) {
@@ -586,4 +587,34 @@ test('0.4 workspace names fall back to the main directory without losing session
   assert.equal(spaces[1].path, '/modern')
   assert.deepEqual(spaces[2].sessionIds, ['c1'])
   assert.equal(spaces[2].path, undefined)
+})
+
+test('the installer prompt copies the release URLs and matches both entry points without changing grants', async () => {
+  const read = (path) => fs.readFileSync(new URL('../' + path, import.meta.url), 'utf8')
+  const manifest = JSON.parse(read('plugin/package.json'))
+  const version = manifest.version
+  const expected = read('plugin/INSTALL.txt').trim()
+  const release = 'https://github.com/idealclover/DSH-Tide/releases/download/v' + version + '/'
+  const writes = []
+  const host = client({ clipboard: { writeText: async (value) => writes.push(value) } })
+  assert.equal(host.api.installPrompt, expected)
+  await host.api.copyPrompt()
+  assert.deepEqual(writes, [expected])
+  assert.equal(host.api.label('复制安装指令', 'Copy install prompt'), '复制安装指令')
+  assert.ok(read('README.md').includes('```text\n' + expected + '\n```'))
+  assert.ok(manifest.files.includes('INSTALL.txt'))
+  assert.ok(expected.includes(release + 'dsh-tide-plugin.zip'))
+  assert.ok(expected.includes(release + 'SHA256SUMS.txt'))
+  assert.match(expected, /不降级/)
+  assert.match(expected, /配对由我完成/)
+  assert.match(expected, /install_bundle/)
+  assert.match(read('app/pubspec.yaml'), new RegExp('^version: ' + version.replaceAll('.', '[.]') + '[+]\\d+', 'm'))
+  assert.equal(JSON.parse(read('tools/android-release.json')).version, version)
+  assert.ok(read('plugin/client.js').includes('安装手机客户端 · ' + version))
+})
+
+test('unavailable clipboard keeps the full prompt available for manual copy', async () => {
+  const { api } = client()
+  await assert.rejects(api.copyPrompt())
+  assert.equal(api.installPrompt, fs.readFileSync(new URL('../plugin/INSTALL.txt', import.meta.url), 'utf8').trim())
 })

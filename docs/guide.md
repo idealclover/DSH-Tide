@@ -4,10 +4,10 @@
 
 ## 安装潮信
 
-当前可[从源码运行](#从源码运行)手机端，电脑端直接选择仓库里的 [plugin/](../plugin/) 目录。预编译安装包发布后可在 [GitHub Releases](https://github.com/idealclover/DSH-Tide/releases) 获取。
+先在电脑上安装 [DSH 管理插件](https://github.com/idealclover/DSH-Tide/releases/download/v1.0.0/dsh-tide-plugin.zip)，再在手机上安装客户端。也可以[从源码运行](#从源码运行)。
 
-- **Android**：安装 ARM64 APK。完整插件包的 `downloads/` 目录里也有一份。0.10.1 起支持[应用内更新](#应用内更新)。
-- **iPhone**：未签名包不能直接安装。可在 Mac 上用 Xcode [从源码签名并运行](#ios)。
+- **Android**：安装 [Android ARM64 APK](https://github.com/idealclover/DSH-Tide/releases/download/v1.0.0/DSH-Tide-arm64.apk)。完整插件包的 `downloads/` 目录里也有一份。0.10.1 起支持[应用内更新](#应用内更新)。
+- **iPhone**：收到测试邀请后可在 TestFlight 安装。开发者也可在 Mac 上用 Xcode [从源码签名并运行](#ios)。
 - **鸿蒙**：手机和平板可使用[鸿蒙构建](#harmonyos)。当前通过加密中继连接，未开放商店下载。
 - **只想试用**：打开潮信，点欢迎页右上角的[「离线体验」](screens/ios-welcome.png)，无需登录或连接电脑。
 
@@ -25,7 +25,10 @@ Android 直装版从 0.10.1 起可以在「关于潮信」点「检查更新」�
 
 ### 1. 安装电脑端插件
 
-在电脑上打开 **DSH → 插件 → 添加插件**，选择解压后的 `dsh-tide` 目录。如果从源码安装，选择仓库里的 [plugin/](../plugin/)。目录中应有 [package.json](../plugin/package.json) 和 [cordis.patch.yml](../plugin/cordis.patch.yml)。
+以下两种安装方式任选一种。
+
+- **Agent 安装**时，在电脑端 DSH 里打开有插件管理权限的对话，把[这段安装指令](../plugin/INSTALL.txt)完整发给 Agent。它会核对安装包和已有版本，检查 Remote。也可以从已安装的潮信管理页下方点「复制安装指令」，在另一台电脑上使用。手机读取权限和配对由本人确认。
+- **手动安装**时，先解压插件包，再打开 **DSH → 插件 → 添加插件**，选择解压后的 `dsh-tide` 目录。如果从源码安装，选择仓库里的 [plugin/](../plugin/)。目录中应有 [package.json](../plugin/package.json) 和 [cordis.patch.yml](../plugin/cordis.patch.yml)。
 
 启用「潮信 · DSH-Tide」，在管理页核对来源和版本，安装所需插件：
 

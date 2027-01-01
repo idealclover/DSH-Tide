@@ -31,7 +31,7 @@ class AboutTide extends StatefulWidget {
 
 class _AboutTideState extends State<AboutTide> {
   bool? night;
-  String version = '0.10.15';
+  String version = '1.0.0';
   @override
   void initState() {
     super.initState();

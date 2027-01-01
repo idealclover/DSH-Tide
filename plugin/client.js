@@ -5,6 +5,14 @@ window.__ModuleLoader__.load({
       h = React.createElement
     const REMOTE = 'ds-harness-remote',
       TOGETHER = 'dsh-harness-together'
+    const installPrompt = `请在当前电脑的 DSH 中安装或升级「潮信」dsh-tide 1.0.0。
+先用 plugin_manager 的 list_bundles 检查现状。已有同版就跳过安装，未启用的通过 set_bundle 启用。保留已有配置，不降级，不覆盖自定义版本。
+需要安装时，下载以下两份文件，按文件名核对 ZIP 的 SHA-256，校验失败就停止。
+https://github.com/idealclover/DSH-Tide/releases/download/v1.0.0/dsh-tide-plugin.zip
+https://github.com/idealclover/DSH-Tide/releases/download/v1.0.0/SHA256SUMS.txt
+将插件安全解压到持久目录，确认 dsh-tide/package.json 的名称和版本。以解压后 dsh-tide 目录的绝对路径为 target，调用 install_bundle 安装并启用。
+检查并启用 DSH Remote（ds-harness-remote），缺少时通过插件管理器安装。仅在我需要切换外部助手时安装或启用 DSH Together（dsh-harness-together）。
+复查并报告各插件版本、启用状态和是否需重启。没有管理工具就给我手动安装路径，不直接修改 DSH 配置。手机读取授权和扫码配对由我完成，不索取任何密码或配对码。`
     const marks = {
       tide: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI1MTIiIGhlaWdodD0iNTEyIiB2aWV3Qm94PSIwIDAgMTAwIDEwMCI+Cjx0aXRsZT7mva7kv6Egwrcg5pGH5bC+PC90aXRsZT4KPGRlZnM+PGNsaXBQYXRoIGlkPSJ0aWRlLWczLWFwcCI+PHJlY3Qgd2lkdGg9IjEwMCIgaGVpZ2h0PSIxMDAiIHJ4PSIyNCIvPjwvY2xpcFBhdGg+PC9kZWZzPgo8ZyBjbGlwLXBhdGg9InVybCgjdGlkZS1nMy1hcHApIj4KICA8cmVjdCB3aWR0aD0iMTAwIiBoZWlnaHQ9IjEwMCIgZmlsbD0iI2QyZjNmMSIvPgogIDxwYXRoIGZpbGw9IiMxMzRkYzciIGQ9Ik02OSA2OUM3OCA0NCA4NCAzNSA5OSAzNEM5OSA1MCA4OCA2MiA2OSA2OVoiLz4KICA8cGF0aCBmaWxsPSIjMTM0ZGM3IiBkPSJNODIgNTRDNjkgNDggNjEgMzQgNjUgMTlDNzkgMjEgODUgMzQgODQgNDNDODggMzIgMTAwIDI4IDEwOSAyOUMxMDggNDUgMTAwIDUzIDgyIDU0WiIvPgogIDxwYXRoIGZpbGw9IiMzMTg4ZmIiIGQ9Ik0tNiA2NUMtMiA0NCAxNSAyNCAzOSAyNEM2OCAyNCA4Mi42NSA1NC40IDgyLjY1IDc5TDgzIDk2TDAgMTA1WiIvPgogIDxwYXRoIGZpbGw9IiMyMDdjZWYiIGQ9Ik0zNCAyMEMzMS4zIDE0LjYgMjguNiA4LjMgMjIuMyA3Ljc2QzE3LjI2IDcuMzEgMTUuNzMgMTQuMjQgMTkuODcgMTcuMjFDMjIuMzkgMTkuMSAyOC44NyAxOC4yOSAzNCAyMFoiLz4KICA8cGF0aCBmaWxsPSIjMjA3Y2VmIiBkPSJNMzYuNyAyMEMzNy41MSAxNC44NyAzOS4zNTUgMTAuMSA0My44MSAxMC4xQzQ4LjEzIDEwLjEgNDguNjcgMTUuNTA5IDQ1LjI1IDE3LjMwOUM0My40MDUgMTguMzggMzkuNzYgMTguODMgMzYuNyAyMFoiLz4KICA8cGF0aCBmaWxsPSJub25lIiBzdHJva2U9IiM3N2I5ZmYiIHN0cm9rZS13aWR0aD0iMy40IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIGQ9Ik0xMyA0NUMxNSA0Mi4zIDE4LjggMzkuMiAyMyAzNyIvPgogIDxwYXRoIGZpbGw9IiMwNjI0NDgiIGQ9Ik0yMy41IDU2LjVMMjMuNSA1OC4yNUMyMy41IDU5Ljc2ODc4MyAyMi4yNjg3ODMgNjEgMjAuNzUgNjFMMjAuNzUgNjFDMTkuMjMxMjE3IDYxIDE4IDU5Ljc2ODc4MyAxOCA1OC4yNUwxOCA1NC43NUMxOCA1My4yMzEyMTcgMTkuMjMxMjE3IDUyIDIwLjc1IDUyTDIwLjc1IDUyQzIyLjI2ODc4MyA1MiAyMy41IDUzLjIzMTIxNyAyMy41IDU0Ljc1WiIvPgogIDxwYXRoIGZpbGw9IiMwNjI0NDgiIGQ9Ik01OC41IDU2LjVMNTguNSA1OC4yNUM1OC41IDU5Ljc2ODc4MyA1Ny4yNjg3ODMgNjEgNTUuNzUgNjFMNTUuNzUgNjFDNTQuMjMxMjE3IDYxIDUzIDU5Ljc2ODc4MyA1MyA1OC4yNUw1MyA1NC43NUM1MyA1My4yMzEyMTcgNTQuMjMxMjE3IDUyIDU1Ljc1IDUyTDU1Ljc1IDUyQzU3LjI2ODc4MyA1MiA1OC41IDUzLjIzMTIxNyA1OC41IDU0Ljc1WiIvPgogIDxwYXRoIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzA2MjQ0OCIgc3Ryb2tlLXdpZHRoPSIyLjg1IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIGQ9Ik0zMi42IDU5QzM0LjQgNjMuNyA0MS43IDYzLjcgNDMuNyA1OSIvPgogIDxwYXRoIGZpbGw9IiNmZGZmZmMiIGQ9Ik0tMiA3NEMyNCA2OCA0MyA4OS43NSA3MyA3NC44NUM4NyA2OCA5OCA2OCAxMTAgNzFMMTEwIDEwNUwtNCAxMDVaIi8+CiAgPHBhdGggZmlsbD0iIzc5ZTVkNyIgZD0iTS0zIDc5QzIzIDczIDQ0IDk2LjUgNzQgODBDODcgNzMgOTggNzMgMTEwIDc3TDExMCAxMDVMLTQgMTA1WiIvPgo8L2c+Cjwvc3ZnPgo=',
       codex:
@@ -72,6 +80,13 @@ window.__ModuleLoader__.load({
       const remote = async (op, args = {}) =>
         unpack(await ctx.connection.rpc.call('/ds-harness-remote', op, args))
       const api = {
+        installPrompt,
+        label(zh, en) {
+          return ctx.get('locale', false)?.resolveText?.({ zh, en }) || zh
+        },
+        async copyPrompt() {
+          await navigator.clipboard.writeText(installPrompt)
+        },
         async inspect() {
           const manager = currentManager()
           const rows = unpack(await manager.listBundles({}))
@@ -169,6 +184,62 @@ window.__ModuleLoader__.load({
         },
       }
       return api
+    }
+    function AgentInstall({ api }) {
+      const [result, setResult] = React.useState('')
+      const [show, setShow] = React.useState(false)
+      const field = React.useRef(null)
+      const label = api.label
+      React.useEffect(() => {
+        if (result === 'manual' && show) {
+          field.current?.focus()
+          field.current?.select()
+        }
+        if (result !== 'copied') return
+        const id = setTimeout(() => setResult(''), 2600)
+        return () => clearTimeout(id)
+      }, [result, show])
+      async function copy() {
+        try {
+          await api.copyPrompt()
+          setResult('copied')
+        } catch {
+          setShow(true)
+          setResult('manual')
+          field.current?.focus()
+          field.current?.select()
+        }
+      }
+      return h(
+        'div',
+        { style: line },
+        h('div', { style: flow },
+          h('strong', { style: { flex: '1 1 180px' } },
+            label('在另一台电脑上安装', 'Install on another computer')),
+          h('button', { type: 'button', style: btn, onClick: copy },
+            result === 'copied'
+              ? label('已复制', 'Copied')
+              : label('复制安装指令', 'Copy install prompt')),
+        ),
+        plain(label('把指令发给那台电脑上的 DSH Agent。授权和配对仍由你完成。',
+          'Paste the prompt into DSH on that computer. You control access and pairing.')),
+        h('div', { role: 'status', style: dim },
+          result === 'manual' ? label('无法自动复制，请手动复制下方指令。', 'Copy the selected text manually.')
+            : result === 'copied' ? label('安装指令已复制。', 'Install prompt copied.') : null),
+        h('button', {
+          type: 'button',
+          style: { ...dim, padding: '4px 0', background: 'transparent', border: 0, cursor: 'pointer', textDecoration: 'underline' },
+          'aria-expanded': show,
+          onClick: () => { setShow(!show); setResult('') },
+        }, show ? label('收起指令', 'Hide prompt') : label('查看指令', 'View prompt')),
+        show ? h('textarea', {
+          ref: field, readOnly: true, rows: 7, value: api.installPrompt,
+          'aria-label': label('潮信安装指令', 'Tide install prompt'),
+          style: { display: 'block', boxSizing: 'border-box', width: '100%', padding: 10,
+            font: 'inherit', lineHeight: 1.55, color: 'inherit', background: 'transparent',
+            border: '1px solid ' + token('border-l2'), borderRadius: 9, resize: 'vertical' },
+        }) : null,
+      )
     }
     function Manager({ api, view }) {
       const [state, set] = React.useState(null),
@@ -445,13 +516,17 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: line },
-          h('strong', null, '获取潮信 0.10.1'),
+          h('strong', null, '安装手机客户端 · 1.0.0'),
           plain(
-            '先将安装包下载到电脑，再用文件传输发到自己的 Android 手机。iPhone 需用 Xcode 签名安装。',
+            'Android 可下载 APK 后传到手机。iPhone 通过 TestFlight 邀请安装，其他平台见安装说明。',
           ),
           h(
             'div',
             { style: { ...flow, marginTop: 12 } },
+            h('a', {
+              href: 'https://github.com/idealclover/DSH-Tide#快速上手',
+              target: '_blank', rel: 'noopener noreferrer', style: btn,
+            }, api.label('各平台安装说明', 'Installation guide')),
             assets.android
               ? h(
                   'a',
@@ -469,7 +544,7 @@ window.__ModuleLoader__.load({
           ),
           assets.android === false || assets.source === false
             ? plain(
-                '部分下载不可用。请在潮信插件目录的 downloads 文件夹中取用文件，或安装带有客户端的完整插件。',
+                '本地下载不可用，请从上方安装说明打开正式版下载页。',
               )
             : null,
         ),
@@ -485,6 +560,7 @@ window.__ModuleLoader__.load({
             ? action('前往 Remote', () => run('正在打开', () => api.open(REMOTE), false))
             : null,
         ),
+        h(AgentInstall, { api }),
       )
     }
     return {

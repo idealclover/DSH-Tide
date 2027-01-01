@@ -51,20 +51,39 @@ https://github.com/user-attachments/assets/8005e5a9-1fc9-40cf-a61c-014f2d7bafe4
 
 ## 快速上手
 
-当前提供源码，安装包发布后会放在 [GitHub Releases](https://github.com/idealclover/DSH-Tide/releases)。配置好 [Flutter 开发环境](docs/guide.md#从源码运行)，连接手机或启动模拟器，就可以用下面的命令运行潮信。
+**电脑装插件，手机装客户端，最后配对。** 电脑需要运行 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。只想先看看界面，可以直接在手机客户端点「离线体验」。
 
-```sh
-git clone https://github.com/idealclover/DSH-Tide.git
-cd DSH-Tide/app
-flutter pub get
-flutter run
+### 1. 在电脑上安装插件
+
+**Agent 安装和手动安装任选一种。** 想交给 Agent 安装，点代码块右上角的复制按钮，把整段话发给电脑端 DSH 里有插件管理权限的 Agent。[纯文本指令](plugin/INSTALL.txt)也随插件包一起提供。
+
+```text
+请在当前电脑的 DSH 中安装或升级「潮信」dsh-tide 1.0.0。
+先用 plugin_manager 的 list_bundles 检查现状。已有同版就跳过安装，未启用的通过 set_bundle 启用。保留已有配置，不降级，不覆盖自定义版本。
+需要安装时，下载以下两份文件，按文件名核对 ZIP 的 SHA-256，校验失败就停止。
+https://github.com/idealclover/DSH-Tide/releases/download/v1.0.0/dsh-tide-plugin.zip
+https://github.com/idealclover/DSH-Tide/releases/download/v1.0.0/SHA256SUMS.txt
+将插件安全解压到持久目录，确认 dsh-tide/package.json 的名称和版本。以解压后 dsh-tide 目录的绝对路径为 target，调用 install_bundle 安装并启用。
+检查并启用 DSH Remote（ds-harness-remote），缺少时通过插件管理器安装。仅在我需要切换外部助手时安装或启用 DSH Together（dsh-harness-together）。
+复查并报告各插件版本、启用状态和是否需重启。没有管理工具就给我手动安装路径，不直接修改 DSH 配置。手机读取授权和扫码配对由我完成，不索取任何密码或配对码。
 ```
 
-点欢迎页右上角的「离线体验」即可用示例会话试用，无需账号。要连接自己的电脑，再完成下面三步。
+手动安装时，[下载电脑端插件](https://github.com/idealclover/DSH-Tide/releases/download/v1.0.0/dsh-tide-plugin.zip)，解压后打开 DSH 的「插件 → 添加插件」，选择解压得到的 `dsh-tide` 目录并启用。在潮信管理页检查必需的 DSH Remote。想切换 Codex 或 Antigravity CLI 时，另装 DSH Together，并在电脑上登录对应的 CLI。
 
-1. 在电脑端 DSH 打开**插件 → 添加插件**，选择仓库里的 [plugin/](plugin/) 目录并启用潮信。再到潮信管理页安装并启用 DSH Remote。
-2. 按提示重启 DSH，在 Remote 中开启**主机模式**。回到潮信管理页，核对[读取权限](docs/guide.md#2-确认手机读取权限)，点「允许手机读取」。这项授权适用于所有已连接的 Remote 设备。
-3. 在电脑的 **DSH Remote → DSH Go** 页面生成二维码。用潮信扫码，核对服务器地址、电脑名称和设备指纹，再把手机显示的八位验证码填回电脑。也可以用同一个 Remote 账号登录潮信，选择这台电脑。
+### 2. 在手机上安装潮信
+
+| 平台 | 安装方式 |
+| --- | --- |
+| Android | [下载 ARM64 APK](https://github.com/idealclover/DSH-Tide/releases/download/v1.0.0/DSH-Tide-arm64.apk)，也可在电脑端潮信插件里下载后传到手机。 |
+| iPhone / iPad | 收到测试邀请后用 TestFlight 安装。开发者可用 [Xcode 签名运行](docs/guide.md#ios)。 |
+| HarmonyOS | [鸿蒙安装与构建说明](docs/guide.md#harmonyos) |
+
+[1.0.0 发布页、源码和校验文件](https://github.com/idealclover/DSH-Tide/releases/tag/v1.0.0) · [从源码运行](docs/guide.md#从源码运行)
+
+### 3. 连接电脑
+
+1. 在 DSH Remote 开启主机模式，按插件提示判断是否需要重启。回到潮信管理页，核对[读取权限](docs/guide.md#2-确认手机读取权限)后点「允许手机读取」。授权适用于所有已连接的 Remote 设备。
+2. 在电脑的「DSH Remote → DSH Go」生成二维码，手机扫码并核对服务器与设备指纹，再把手机显示的八位码填回电脑。也可以用同一个 Remote 账号登录后选择这台电脑。
 
 远程使用时，电脑需保持联网并运行 DSH，休眠后会断开连接。在「连接与设置」中开启[消息通知](docs/guide.md#消息通知)，连接期间有新回复、提问或审批时会收到提醒。应用被系统挂起或关闭后没有离线推送。[常见问题](docs/guide.md#常见问题)
 

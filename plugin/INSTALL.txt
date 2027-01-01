@@ -1,0 +1,8 @@
+请在当前电脑的 DSH 中安装或升级「潮信」dsh-tide 1.0.0。
+先用 plugin_manager 的 list_bundles 检查现状。已有同版就跳过安装，未启用的通过 set_bundle 启用。保留已有配置，不降级，不覆盖自定义版本。
+需要安装时，下载以下两份文件，按文件名核对 ZIP 的 SHA-256，校验失败就停止。
+https://github.com/idealclover/DSH-Tide/releases/download/v1.0.0/dsh-tide-plugin.zip
+https://github.com/idealclover/DSH-Tide/releases/download/v1.0.0/SHA256SUMS.txt
+将插件安全解压到持久目录，确认 dsh-tide/package.json 的名称和版本。以解压后 dsh-tide 目录的绝对路径为 target，调用 install_bundle 安装并启用。
+检查并启用 DSH Remote（ds-harness-remote），缺少时通过插件管理器安装。仅在我需要切换外部助手时安装或启用 DSH Together（dsh-harness-together）。
+复查并报告各插件版本、启用状态和是否需重启。没有管理工具就给我手动安装路径，不直接修改 DSH 配置。手机读取授权和扫码配对由我完成，不索取任何密码或配对码。

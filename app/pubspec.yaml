@@ -1,7 +1,7 @@
 name: dsh_tide
 description: 潮信 · DSH-Tide · DSH 的轻量移动客户端
 publish_to: none
-version: 0.10.15+33
+version: 1.0.0+34
 environment:
   sdk: ^3.9.0
 dependencies:

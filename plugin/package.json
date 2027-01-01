@@ -1,6 +1,6 @@
 {
   "name": "dsh-tide",
-  "version": "0.10.1",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "潮信 · 管理 DSH Remote 的手机连接与 Together 引擎",
@@ -22,6 +22,7 @@
     "cordis.patch.yml",
     "LICENSE",
     "NOTICES.md",
+    "INSTALL.txt",
     "links.js",
     "mobile.js",
     "attachments.js"
