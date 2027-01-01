@@ -1,6 +1,6 @@
 """Vendor only the reachable Dart protocol libraries at the pinned dsh-Go revision."""
 from pathlib import Path
-import re, shutil, subprocess,sys
+import os, re, shutil, subprocess, sys
 src=Path(sys.argv[1]).resolve()
 rev='9a2c6fe1f1323c2e1cf013cd44e453a0ef8190f2'
 assert subprocess.check_output(['git','-C',src,'rev-parse','HEAD'],text=True).strip()==rev
@@ -38,9 +38,9 @@ dependencies:
         d.parent.mkdir(parents=True,exist_ok=True)
         d.write_text(t)
     print(name,len(seen))
-# Desktop DSH 0.3 + Remote 0.6.12 session status.
+# Session status and DSH 0.4's read-only search stream (Remote 0.6.13).
 f=out/'dsh_remote/lib/src/carrier/remote_endpoints.dart'
-s=f.read_text().replace("  'session/control',","  'sessionStatus/follow',\n  'session/control',").replace("  ..._streamEndpoints,","""  ..._streamEndpoints,
+s=f.read_text().replace("  'session/control',","  'sessionStatus/follow',\n  'session/searchStream',\n  'session/control',").replace("  ..._streamEndpoints,","""  ..._streamEndpoints,
   'sessionStatus/mark',
   'tideMobile/page',
   'tideMobile/models',
@@ -58,6 +58,19 @@ marker='  /// Drops the current socket'
 source=f.read_text()
 assert marker in source
 f.write_text(source.replace(marker,"  /// A foreground or network-change hint may shorten a scheduled backoff,\n  /// but must not tear down an established link or an in-flight handshake.\n  void retryWaitingConnection() {\n    if (_closed || _link != null || _connecting != null || _state != DshConnectionState.reconnecting) return;\n    if (_retryTimer?.isActive != true) return;\n    _retryTimer?.cancel();\n    _attempt = 0;\n    _ensureConnecting();\n  }\n\n"+marker,1))
+# Reuse the current stat from the app's workspace cache check, while keeping
+# the SDK's version checks on byte windows and after the binary transfer.
+f=out/'dsh_client/lib/src/files_api.dart'
+source=f.read_text()
+pos=source.index('  Future<int> readFile(')
+start=source.index('    required FutureOr<void> Function(Uint8List chunk) onChunk,',pos)
+source=source[:start]+"""    // A fresh stat from the same session/path used to check a local copy.
+    DshFileStat? initialStat,
+"""+source[start:]
+original='    final stat = await statFile(sessionId, path);'
+assert source.count(original)==1
+f.write_text(source.replace(original,'    final stat = initialStat ?? await statFile(sessionId, path);'))
+
 # Use the same negotiated workspace upload for in-memory and file-backed
 # payloads. A phone can read only the chunk acknowledged by the receiver.
 f=out/'dsh_remote/lib/src/carrier/tunnel_carrier.dart'
@@ -92,3 +105,14 @@ source=source[:i]+"""        final chunk = await read(offset, end - offset);
 """+source[j:]
 source=source[:i]+source[i:].replace('        offset = end;', '        offset = end;\n        onProgress?.call(end);',1)
 f.write_text(source)
+
+# Only the hooks in vendored sources are a patch. DirectUpgrade and the
+# channel handoff are maintained in packages/dsh_remote alongside those files.
+# Do not accidentally apply a patch to an enclosing checkout on nested runs.
+root = out.parent
+for name in ('direct-recovery.patch', 'detail-follow.patch', 'dsh-040.patch'):
+    patch = root / 'tools' / name
+    subprocess.run(['git', 'apply', '--whitespace=error', str(patch)], cwd=root,
+                   env={**os.environ, 'GIT_CEILING_DIRECTORIES': str(root.parent)}, check=True)
+assert 'activateOnOpen' in (out/'dsh_client/lib/src/session_api.dart').read_text()
+assert 'DirectUpgrade.capability' in (out/'dsh_remote/lib/src/account/remote_account.dart').read_text()

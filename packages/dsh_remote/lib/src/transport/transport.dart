@@ -139,6 +139,24 @@ abstract interface class LeaseAwareTransport implements SecureHandshakeTransport
   void checkControlHealth();
 }
 
+/// A data path that can be retired independently of its Control socket.
+/// The Host must also advertise remote.transport.upgrade.v1.
+abstract interface class UpgradeSource implements LeaseAwareTransport {
+  bool get permitsDirect;
+  void beginDrain(bool Function() replacementAlive);
+  void finishDrain();
+}
+
+/// A verified, ordered data channel for the *same* authorized connection.
+/// Frames on this path always carry a sequence number.
+abstract interface class DirectPath {
+  RemoteTransportMode get mode;
+  bool get alive;
+  void bind(TransportDataHandler receive, void Function() closed);
+  Future<void> send(Uint8List ciphertext, {required int counter});
+  void close();
+}
+
 /// Thrown while establishing a transport (Control handshake, connect
 /// request). [code] as in [RemoteTransportClosed].
 class RemoteTransportException implements Exception {

@@ -27,7 +27,6 @@ List<NextStep> nextSteps(
   Iterable<Topic> topics, {
   String? current,
   DateTime? now,
-  bool onlySessions = false,
 }) {
   final clock = now ?? DateTime.now();
   final excluded = <String>{
@@ -40,8 +39,7 @@ List<NextStep> nextSteps(
   for (final t in topics) {
     // Derive repeated combinations only from recent visible sessions.
     // Pending conversations may count toward a habit, but aren't resurfaced.
-    if (!onlySessions &&
-        !desk.hasDraft('') &&
+    if (!desk.hasDraft('') &&
         t.native == null &&
         desk.available(t.engine) &&
         (desk.newAgent == null || desk.newAgent == t.engine) &&
@@ -62,12 +60,7 @@ List<NextStep> nextSteps(
     final draft = desk.hasDraft(t.id);
     final pin = desk.pinned.contains(t.id);
     final unread = desk.feed.ready && desk.state(t.id).unread;
-    if (!pin &&
-        !draft &&
-        visit < 0 &&
-        age > 168 &&
-        !t.busy &&
-        !(onlySessions && unread)) {
+    if (!pin && !draft && visit < 0 && age > 168 && !t.busy && !unread) {
       continue;
     }
     final reason = draft
@@ -83,9 +76,9 @@ List<NextStep> nextSteps(
         : '最近活跃';
     final score =
         (draft ? 600 : 0) +
-        (pin ? 250 : 0) +
-        (unread ? 155 : 0) +
-        (visit < 0 ? 0 : 145 - visit * 5) +
+        (pin ? (age < 48 ? 170 : 95) : 0) +
+        (unread ? (pin ? 26 : 155) : 0) +
+        (visit < 0 ? 0 : 220 - visit * 7) +
         (t.busy ? 30 : 0) +
         (84 - age ~/ 2).clamp(0, 84);
     results.add(NextStep(t, reason, t.title, score));
@@ -111,7 +104,17 @@ List<NextStep> nextSteps(
     final time = b.topic.time.compareTo(a.topic.time);
     return time != 0 ? time : a.topic.id.compareTo(b.topic.id);
   });
-  return results.take(5).toList();
+  // Keep the first choice relevant, then offer a different kind of action
+  // before repeating pins. A long pin list must not crowd everything else out.
+  final choices = <NextStep>[];
+  final reasons = <String>{};
+  for (final step in results) {
+    if (reasons.add(step.reason)) choices.add(step);
+  }
+  return [
+    ...choices,
+    ...results.where((s) => !choices.contains(s)),
+  ].take(5).toList();
 }
 
 /// One compact invitation. The active item follows its session, not its index,

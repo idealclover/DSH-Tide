@@ -1,6 +1,9 @@
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
+import 'dart:async';
+import 'allowance_view.dart';
 import 'desk.dart';
+import 'quota.dart';
 import 'style.dart';
 
 typedef ModelPick = ({String? engine, LaunchModel? model});
@@ -11,6 +14,7 @@ Future<ModelPick?> pickModel(
   required String? engine,
   required LaunchModel? model,
   bool existing = false,
+  String? sessionId,
 }) {
   FocusManager.instance.primaryFocus?.unfocus();
   return showModalBottomSheet<ModelPick>(
@@ -18,11 +22,15 @@ Future<ModelPick?> pickModel(
     useSafeArea: true,
     isScrollControlled: true,
     useRootNavigator: true,
+    sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+        ? AnimationStyle.noAnimation
+        : null,
     builder: (_) => ModelsSheet(
       desk: desk,
       initial: engine,
       current: model,
       existing: existing,
+      sessionId: sessionId,
     ),
   );
 }
@@ -33,10 +41,11 @@ class ModelsSheet extends StatefulWidget {
     required this.desk,
     this.initial,
     this.current,
+    this.sessionId,
     this.existing = false,
   });
   final Desk desk;
-  final String? initial;
+  final String? initial, sessionId;
   final LaunchModel? current;
   final bool existing;
   @override
@@ -45,8 +54,19 @@ class ModelsSheet extends StatefulWidget {
 
 class _ModelsSheetState extends State<ModelsSheet> {
   Desk get desk => widget.desk;
-  late String? engine = desk.available(widget.initial)
-      ? widget.initial ?? 'dsh'
+  String? get activeEngine => desk.selected[widget.sessionId] ?? widget.initial;
+  bool get inherits => !widget.existing && widget.initial == null;
+  LaunchModel? get current {
+    final id = widget.sessionId;
+    if (id != null && desk.selected.containsKey(id)) {
+      return desk.sessionModels[id];
+    }
+    if (inherits) return desk.computerModel;
+    return widget.current;
+  }
+
+  late String? engine = desk.available(activeEngine)
+      ? activeEngine ?? current?.engine ?? 'dsh'
       : 'dsh';
   final search = TextEditingController();
   final rail = ScrollController();
@@ -55,6 +75,12 @@ class _ModelsSheetState extends State<ModelsSheet> {
   String? problem;
   bool loading = false, choosing = false;
   int generation = 0;
+  List<Allowance> windows = const [];
+  bool expanded = false;
+  String? detail;
+  final detailPanel = GlobalKey();
+  final loaded = <String, List<LaunchModel>>{};
+  final allowances = <String, List<Allowance>>{};
 
   @override
   void initState() {
@@ -65,13 +91,12 @@ class _ModelsSheetState extends State<ModelsSheet> {
 
   void reveal() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (engine == null) return;
+      if (!mounted || engine == null) return;
       final target = tabs[engine]?.currentContext;
       if (target != null) {
         Scrollable.ensureVisible(
           target,
-          alignment: .4,
+          alignment: 0,
           duration: context.motion(160),
         );
       }
@@ -88,7 +113,10 @@ class _ModelsSheetState extends State<ModelsSheet> {
   void selectTab(String? next) {
     if (choosing || next == engine) return;
     engine = next;
-    rows = [];
+    detail = null;
+    rows = loaded[next] ?? const [];
+    expanded = false;
+    windows = allowances[next] ?? const [];
     search.clear();
     load();
     reveal();
@@ -98,7 +126,14 @@ class _ModelsSheetState extends State<ModelsSheet> {
     final epoch = ++generation;
     final id = engine;
     setState(() {
-      loading = id != null || force;
+      loading = force || (id != null && !loaded.containsKey(id));
+      if (force) {
+        detail = null;
+        loaded.clear();
+        allowances.clear();
+        expanded = false;
+        windows = const [];
+      }
       problem = null;
     });
     try {
@@ -108,8 +143,16 @@ class _ModelsSheetState extends State<ModelsSheet> {
         selectTab('dsh');
         return;
       }
+      if (!force && loaded.containsKey(id)) {
+        if (!allowances.containsKey(id) && id != 'dsh') {
+          unawaited(readQuota(id, epoch));
+        }
+        return;
+      }
       final result = await desk.models(id, force: force);
-      if (mounted && epoch == generation) setState(() => rows = result);
+      if (!mounted || epoch != generation) return;
+      setState(() => rows = loaded[id] = result);
+      if (id != 'dsh') unawaited(readQuota(id, epoch));
     } catch (error) {
       if (mounted && epoch == generation) {
         setState(() {
@@ -122,6 +165,12 @@ class _ModelsSheetState extends State<ModelsSheet> {
     }
   }
 
+  Future<void> readQuota(String id, int epoch) async {
+    final value = await desk.allowance(id);
+    if (!mounted || epoch != generation) return;
+    setState(() => windows = allowances[id] = value);
+  }
+
   void choose(String? target, LaunchModel? model) {
     if (!desk.available(target) ||
         choosing ||
@@ -129,6 +178,25 @@ class _ModelsSheetState extends State<ModelsSheet> {
       return;
     }
     Navigator.pop<ModelPick>(context, (engine: target, model: model));
+  }
+
+  LaunchModel? preview(LaunchModel model) {
+    if (model.same(current)) return current;
+    if (model.engine == 'dsh' && inherits && model.same(desk.nativeDefault)) {
+      return desk.nativeDefault;
+    }
+    return null;
+  }
+
+  // The level highlighted in the row must also be the one committed by
+  // tapping the model name (including a favorite resolved against a live list).
+  void chooseRow(LaunchModel model) {
+    final selection = preview(model);
+    final level = model.preferredEffort(selection);
+    choose(
+      model.engine,
+      model.withEffort(level, reset: selection?.resetEffort == true),
+    );
   }
 
   Future<void> favorite(LaunchModel model) async {
@@ -140,7 +208,7 @@ class _ModelsSheetState extends State<ModelsSheet> {
       final live = await desk.resolveFavorite(model);
       if (!mounted) return;
       choosing = false;
-      choose(live.engine, live);
+      chooseRow(live);
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -198,38 +266,178 @@ class _ModelsSheetState extends State<ModelsSheet> {
     );
   }
 
-  Widget entry(BuildContext ctx, LaunchModel model) {
-    final active = model.same(widget.current);
+  void toggleEffort(LaunchModel model) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => detail = detail == model.key ? null : model.key);
+    if (detail == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final panel = detailPanel.currentContext;
+      if (!mounted || panel == null || detail != model.key) return;
+      Scrollable.ensureVisible(
+        panel,
+        duration: context.motion(170),
+        curve: Curves.easeOutCubic,
+        alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+      );
+    });
+  }
+
+  Widget entry(BuildContext ctx, LaunchModel entry) {
+    // Don't start every CLI just to display a list of favorites.
+    final model = engine == null
+        ? loaded[entry.engine]?.where(entry.same).firstOrNull ?? entry
+        : entry;
+    final active = !inherits && model.same(current);
+    final selection = preview(model);
+    final value = model.preferredEffort(selection);
+    final opened = detail == model.key;
+    final adjustable = model.efforts.length > 1;
     final group = [
       if (engine == null) agentName(model.engine),
       if (model.group != null) model.group!,
     ].join(' · ');
-    return ListTile(
-      key: ValueKey(('model', model.key)),
-      contentPadding: const EdgeInsets.fromLTRB(20, 0, 8, 0),
-      leading: engine == null ? AgentMark(model.engine, size: 23) : null,
-      title: Row(
-        children: [
-          Flexible(
-            child: Text(
-              model.name,
-              style: ctx.t.titleMedium?.copyWith(
-                color: active ? ctx.c.primary : null,
+    final disabled = choosing || loading;
+    final visibleLevel =
+        value != null &&
+            (selection?.effort != null || model.rememberedEffort != null) &&
+            model.efforts.containsKey(value)
+        ? model.labelFor(value)
+        : null;
+    final heading = visibleLevel != null ? '思考 · $visibleLevel' : '思考强度';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ListTile(
+          key: ValueKey(('model', model.key)),
+          contentPadding: const EdgeInsets.fromLTRB(20, 0, 12, 0),
+          leading: engine == null ? AgentMark(model.engine, size: 23) : null,
+          title: Row(
+            children: [
+              Flexible(
+                child: Text(
+                  model.name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: ctx.t.titleMedium?.copyWith(
+                    color: active ? ctx.c.primary : null,
+                  ),
+                ),
               ),
+              if (active) ...[
+                const SizedBox(width: 6),
+                Icon(CupertinoIcons.check_mark, size: 16, color: ctx.c.primary),
+              ],
+            ],
+          ),
+          subtitle: group.isEmpty ? null : Text(group, style: ctx.t.bodySmall),
+          selected: active,
+          onTap: disabled
+              ? null
+              : () => engine == null ? favorite(entry) : chooseRow(model),
+          trailing: adjustable
+              ? Semantics(
+                  expanded: opened,
+                  button: true,
+                  label: '${model.name} 的思考强度，${visibleLevel ?? "默认"}',
+                  excludeSemantics: true,
+                  onTap: disabled ? null : () => toggleEffort(model),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: (MediaQuery.sizeOf(ctx).width * .42).clamp(
+                        118.0,
+                        152.0,
+                      ),
+                    ),
+                    child: TextButton(
+                      key: ValueKey(('effort', model.key)),
+                      onPressed: disabled ? null : () => toggleEffort(model),
+                      style: TextButton.styleFrom(
+                        foregroundColor: opened || active
+                            ? ctx.c.primary
+                            : ctx.c.onSurfaceVariant,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(48, 48),
+                        textStyle: ctx.t.labelMedium,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              heading,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Icon(
+                            opened
+                                ? CupertinoIcons.chevron_up
+                                : CupertinoIcons.chevron_down,
+                            size: 12,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              : null,
+        ),
+        if (opened && adjustable)
+          Padding(
+            key: detailPanel,
+            padding: const EdgeInsets.fromLTRB(18, 0, 14, 8),
+            child: Wrap(
+              spacing: 5,
+              runSpacing: 0,
+              children: [
+                for (final level in <String?>[null, ...model.efforts.keys])
+                  ChoiceChip(
+                    key: ValueKey(('level', model.key, level)),
+                    selected: value == level,
+                    showCheckmark: false,
+                    selectedColor: ctx.c.primary,
+                    backgroundColor: ctx.c.surfaceContainer,
+                    side: BorderSide.none,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    labelPadding: const EdgeInsets.symmetric(horizontal: 5),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 6,
+                    ),
+                    label: ConstrainedBox(
+                      constraints: const BoxConstraints(minWidth: 24),
+                      child: Text(
+                        level == null ? '默认' : model.labelFor(level),
+                        textAlign: TextAlign.center,
+                        style: ctx.t.labelMedium?.copyWith(
+                          color: value == level
+                              ? ctx.c.onPrimary
+                              : ctx.c.onSurface,
+                          fontWeight: value == level
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    tooltip: level == null
+                        ? model.efforts.containsKey(model.defaultEffort)
+                              ? '模型默认 · ${model.labelFor(model.defaultEffort!)}'
+                              : '使用模型默认强度'
+                        : '思考强度 · ${model.labelFor(level)}',
+                    onSelected: disabled
+                        ? null
+                        : (_) => choose(
+                            model.engine,
+                            model.withEffort(level, reset: level == null),
+                          ),
+                  ),
+              ],
             ),
           ),
-          if (active) ...[
-            const SizedBox(width: 8),
-            Icon(CupertinoIcons.check_mark, size: 16, color: ctx.c.primary),
-          ],
-        ],
-      ),
-      subtitle: group.isEmpty ? null : Text(group, style: ctx.t.bodySmall),
-      selected: active,
-      onTap: choosing || loading
-          ? null
-          : () =>
-                engine == null ? favorite(model) : choose(model.engine, model),
+      ],
     );
   }
 
@@ -269,17 +477,16 @@ class _ModelsSheetState extends State<ModelsSheet> {
           (agent != 'dsh' ||
               !widget.existing ||
               useDefault != null ||
-              widget.initial != 'dsh');
+              activeEngine != 'dsh');
       final inherit = !widget.existing && widget.initial == null;
-      final useSearch = data.length > 7 || search.text.isNotEmpty;
+      // Reserve the same header and list viewport across tabs and requests.
+      final useSearch = height >= 310 || search.text.isNotEmpty;
       return Padding(
         padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(ctx).bottom),
         child: SafeArea(
           top: false,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: height * (tight ? .90 : .78),
-            ),
+          child: SizedBox(
+            height: (height * (tight ? .94 : .68)).clamp(0.0, 560.0),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -288,16 +495,25 @@ class _ModelsSheetState extends State<ModelsSheet> {
                     padding: const EdgeInsets.only(left: 20, right: 9),
                     child: Section(
                       '选择 Agent 和模型',
-                      end: IconButton(
-                        onPressed: loading || choosing
-                            ? null
-                            : () => load(force: true),
-                        tooltip: '刷新模型列表',
-                        icon: const Icon(CupertinoIcons.refresh, size: 20),
-                      ),
+                      end: loading || choosing
+                          ? const SizedBox(
+                              width: 48,
+                              height: 48,
+                              child: Center(child: TideActivity()),
+                            )
+                          : IconButton(
+                              onPressed: loading || choosing
+                                  ? null
+                                  : () => load(force: true),
+                              tooltip: '刷新模型列表',
+                              icon: const Icon(
+                                CupertinoIcons.refresh,
+                                size: 20,
+                              ),
+                            ),
                     ),
                   ),
-                if (!tight || !useSearch)
+                if (height >= 225 || !useSearch)
                   Padding(
                     padding: const EdgeInsets.only(left: 16),
                     child: Row(
@@ -328,10 +544,11 @@ class _ModelsSheetState extends State<ModelsSheet> {
                         isDense: true,
                         prefixIcon: Icon(CupertinoIcons.search, size: 17),
                       ),
-                      onChanged: (_) => setState(() {}),
+                      onChanged: (_) => setState(() => detail = null),
                     ),
                   ),
-                if (loading || choosing) const Center(child: TideActivity()),
+                if (tight && (loading || choosing))
+                  const Center(child: TideActivity()),
                 if (problem != null || invalid)
                   ConstrainedBox(
                     constraints: BoxConstraints(maxHeight: tight ? 60 : 92),
@@ -350,10 +567,9 @@ class _ModelsSheetState extends State<ModelsSheet> {
                     padding: const EdgeInsets.symmetric(horizontal: 18),
                     child: Text('正在确认模型…', style: ctx.t.bodySmall),
                   ),
-                Flexible(
+                Expanded(
                   child: ListView.builder(
                     key: ValueKey((agent, q)),
-                    shrinkWrap: true,
                     keyboardDismissBehavior:
                         ScrollViewKeyboardDismissBehavior.onDrag,
                     padding: const EdgeInsets.only(top: 2, bottom: 12),
@@ -385,17 +601,32 @@ class _ModelsSheetState extends State<ModelsSheet> {
                               ListTile(
                                 key: ValueKey('default-$agent'),
                                 leading: AgentMark(agent, size: 21),
-                                title: const Text(
-                                  '默认模型',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
+                                title: Row(
+                                  children: [
+                                    const SizedBox(height: 44),
+                                    const Flexible(
+                                      child: Text(
+                                        '默认模型',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                    if (windows.isNotEmpty) ...[
+                                      const SizedBox(width: 5),
+                                      AllowanceButton(
+                                        windows: windows,
+                                        expanded: expanded,
+                                        toggle: () => setState(
+                                          () => expanded = !expanded,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                                 selected:
-                                    widget.initial == agent &&
-                                    widget.current == null,
+                                    activeEngine == agent && current == null,
                                 trailing:
-                                    widget.initial == agent &&
-                                        widget.current == null
+                                    activeEngine == agent && current == null
                                     ? Icon(
                                         CupertinoIcons.check_mark,
                                         color: ctx.c.primary,
@@ -406,6 +637,15 @@ class _ModelsSheetState extends State<ModelsSheet> {
                                 onTap: loading || choosing
                                     ? null
                                     : () => choose(agent, useDefault),
+                              ),
+                            if (q.isEmpty && canDefault && windows.isNotEmpty)
+                              motionSize(
+                                ctx,
+                                alignment: Alignment.topCenter,
+                                milliseconds: 165,
+                                child: expanded
+                                    ? AllowanceDetails(windows)
+                                    : const SizedBox(width: double.infinity),
                               ),
                             if (q.isEmpty && (canDefault || !widget.existing))
                               const Divider(indent: 18, endIndent: 18),

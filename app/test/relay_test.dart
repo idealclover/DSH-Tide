@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:dsh_tide/attachment_cache.dart';
 import 'package:dsh_tide/files.dart';
 import 'package:dsh_tide/outgoing.dart';
 import 'package:dsh_remote/dsh_remote.dart' as r;
@@ -290,12 +291,23 @@ void main() {
           ),
         ),
       ]) {
-        final saved = await FileTransfer(
-          client,
-          's',
-          file,
-        ).fetch(root, (_, _) {});
-        expect(await saved.readAsBytes(), file.picture ? photo : data);
+        final endpoint = file.picture
+            ? 'session/attachment'
+            : file.upload != null
+            ? 'tideMobile/attachment'
+            : 'workspaceFiles/readBytes';
+        int transfers() => host.calls.where((x) => x.$1 == endpoint).length;
+        final beforeReads = transfers();
+        for (var i = 0; i < 2; i++) {
+          final saved = await AttachmentCache(root).open(
+            FileTransfer(client, 's', file),
+            scope: 'loopback',
+            progress: (_, _) {},
+          );
+          expect(await saved.file.readAsBytes(), file.picture ? photo : data);
+          await saved.release();
+        }
+        expect(transfers(), beforeReads + 1);
       }
       // A half-open tunnel still appears online to the mux. Simulate a
       // suspended phone, then leave one actual foreground probe unanswered.

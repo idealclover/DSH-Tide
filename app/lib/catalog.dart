@@ -44,16 +44,18 @@ class CatalogPage {
     this.unread,
     this.engines,
     this.providers,
-    this.pinned,
+    this.suggestions,
     this.favorites,
+    this.inherited,
   );
   final List<r.SessionSummary> rows;
   final PageCursor? next;
   final int unread;
   final List<String> engines;
   final List<String>? providers;
-  final List<r.SessionSummary> pinned;
+  final List<r.SessionSummary> suggestions;
   final List<LaunchModel> favorites;
+  final LaunchModel? inherited;
 
   static Future<CatalogPage> read(
     Call call,
@@ -105,6 +107,14 @@ class CatalogPage {
             next['id'] != previous?.id)) {
       throw problem;
     }
+    final lookup = {for (final row in items) row.sessionId: row};
+    final suggestions = <String, r.SessionSummary>{};
+    for (final ref in (value['suggestions'] as List? ?? const []).take(16)) {
+      final row = ref is String ? lookup[ref] : r.SessionSummary.fromJson(ref);
+      if (row != null && row.sessionId.isNotEmpty) {
+        suggestions[row.sessionId] = row;
+      }
+    }
     return CatalogPage(
       items,
       next == null ? null : previous,
@@ -115,16 +125,13 @@ class CatalogPage {
           .where((id) => id != 'dsh' && agents.containsKey(id))
           .toSet()
           .toList(),
-      (value['pinned'] as List? ?? const [])
-          .take(4)
-          .map(r.SessionSummary.fromJson)
-          .where((row) => row.sessionId.isNotEmpty)
-          .toList(),
+      suggestions.values.toList(),
       (value['favorites'] as List? ?? const [])
           .take(96)
           .map(LaunchModel.parse)
           .whereType<LaunchModel>()
           .toList(),
+      LaunchModel.inherited(value['inherited']),
     );
   }
 }

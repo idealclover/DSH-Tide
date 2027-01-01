@@ -34,6 +34,11 @@ android {
         packaging.jniLibs.excludes.addAll(listOf("**/armeabi-v7a/*.so","**/x86_64/*.so","**/x86/*.so"))
     }
 
+    // The self-updater belongs only in the directly distributed APK.
+    if (providers.environmentVariable("TIDE_STORE_BUILD").orNull != "1") {
+        sourceSets.getByName("release").manifest.srcFile("src/direct/AndroidManifest.xml")
+    }
+
     val keyPath = rootProject.file("../../.signing/kite.p12")
     val passPath = rootProject.file("../../.signing/password")
     if (keyPath.exists() && passPath.exists()) {

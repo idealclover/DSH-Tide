@@ -7,8 +7,15 @@ import 'package:dsh_remote/dsh_remote.dart' as r;
 import 'package:dsh_tide/together.dart';
 import 'package:dsh_tide/catalog.dart';
 import 'package:dsh_tide/files.dart';
+import 'package:dsh_tide/quota.dart';
+import 'package:dsh_tide/session_search.dart';
+import 'package:dsh_tide/session_flow.dart';
 
 Future<void> main(List<String> args) async {
+  if (args.contains('--search') &&
+      !Platform.environment.containsKey('TIDE_TEST_REMOTE')) {
+    throw ArgumentError('--search needs TIDE_TEST_REMOTE for its fixture');
+  }
   final root = Directory.systemTemp.createTempSync('tide-smoke-');
   final home = Directory('${root.path}/data')..createSync();
   final patch = File('${root.path}/tide.yml');
@@ -25,6 +32,12 @@ Future<void> main(List<String> args) async {
     favoritesFile.parent.createSync(recursive: true);
     favoritesFile.writeAsStringSync(
       jsonEncode({
+        'modelEfforts': {
+          'codex/tide-fixture-model': 'low',
+          'dsh/first/tide-dsh': 'off',
+          'dsh/tide-dsh': 'high',
+          'dsh/never/leak': 'hidden',
+        },
         'favoriteModels': [
           {
             'harness': 'codex',
@@ -48,9 +61,15 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   const {id,method}=JSON.parse(line)
   if(id===undefined)return
   const result=method==='model/list'?{data:[
-    {id:'test-alias',model:'tide-fixture-model',displayName:'Tide Fixture'},
+    {id:'test-alias',model:'tide-fixture-model',displayName:'Tide Fixture',
+      supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'},{reasoningEffort:'high'}],
+      defaultReasoningEffort:'medium'},
     {id:'test-hidden',hidden:true},
-  ]}:method==='initialize'?{userAgent:'tide-smoke'}:{}
+  ]}:method==='account/rateLimits/read'?{rateLimits:{
+    primary:{usedPercent:22,windowDurationMins:300},
+    secondary:{usedPercent:41,windowDurationMins:10080},
+    credits:{balance:'5.88'}
+  }}:method==='initialize'?{userAgent:'tide-smoke'}:{}
   console.log(JSON.stringify({id,result}))
 })
 """);
@@ -103,7 +122,19 @@ export function apply(ctx) {
         writing=true
         try {
           const ref=await ctx.get('attachments',false).saveFile({name:'测试资料.txt',data:Buffer.from('fixture-'.repeat(70000))})
-          const event=session.append('user/message',{id:'tide-test',role:'user',source:{kind:'user'},content:[{type:'file',attachment:ref}]},{surfaceOp:'append'})
+          const event=session.append('user/message',{id:'tide-test',role:'user',source:{kind:'user'},content:[{type:'text',text:'去海边🐳吹风吗？'},{type:'file',attachment:ref}]},{surfaceOp:'append'})
+          // A settled Together turn rejects the next native DSH step.
+          // Include the stream field required by the live snapshot.
+          const meta={turn:1,step:1}
+          session.append('turn/start',{turn:1})
+          session.append('step/start',meta)
+          session.append('assistant/message',{ ...meta, stream:[], message:{
+            role:'assistant',id:'fixture-reply',content:[{type:'text',text:'test reply 🐬 松阴溪绿道'}],
+            source:{kind:'model',provider:'federated/codex',model:'fixture',
+              replayState:{schema:'dsh.federated.replay.v1',harness:'codex',phase:'final',nativeMessageId:'fixture-1'}}}
+          },{surfaceOp:'append'})
+          session.append('step/end',meta)
+          session.append('turn/end',{turn:1,reason:{kind:'blocked'}})
           writeFileSync(${jsonEncode(resultFile.path)},JSON.stringify({seq:event.seq,ref}))
         } catch(e){
           writeFileSync(${jsonEncode(resultFile.path)},JSON.stringify({error:e.message}))
@@ -280,17 +311,28 @@ export function apply(ctx) {
     if (id.isEmpty || !(await c.listSessions()).any((s) => s.sessionId == id)) {
       throw StateError('session list');
     }
-    Future<CatalogPage> page({String tab = 'all', String? scope}) =>
-        CatalogPage.read((method, args) => c.rpc.call(method, args), (
-          query: 'tide smoke',
-          engine: '',
-          tab: tab,
-          workspace: scope ?? workspace,
-          extra: false,
-        ), fresh: true);
+    Future<CatalogPage> page({
+      String tab = 'all',
+      String? scope,
+      String query = 'tide smoke',
+    }) => CatalogPage.read((method, args) => c.rpc.call(method, args), (
+      query: query,
+      engine: '',
+      tab: tab,
+      workspace: scope ?? workspace,
+      extra: false,
+    ), fresh: true);
     if (args.contains('--plugin') || together != null) {
       await c.renameSession(id, 'Tide smoke');
       final firstPage = await page();
+      final filtered = await page(tab: 'running', query: '');
+      if (firstPage.suggestions.isNotEmpty) {
+        throw StateError('Suggestions should be absent in search');
+      }
+      if (filtered.rows.isNotEmpty ||
+          !filtered.suggestions.any((s) => s.sessionId == id)) {
+        throw StateError('Inbox tab changed the recommendation context');
+      }
       if (together != null) {
         if (!(firstPage.providers ?? []).contains('codex') ||
             firstPage.favorites.length != 1 ||
@@ -328,6 +370,31 @@ export function apply(ctx) {
         .timeout(const Duration(seconds: 8));
     if (topic is! r.SessionSnapshotEvent) throw StateError('no snapshot');
     stdout.writeln('session/create, session/list and session/follow OK');
+    final primary = c.mux.open('session/follow', {
+      'request': {
+        'address': c.sessionAddressOf(id),
+        'maxMessages': 12,
+        'activate': true,
+        'assistantStream': true,
+      },
+    });
+    try {
+      final frame = await primary.items.first.timeout(
+        const Duration(seconds: 8),
+      );
+      if (frame is! Map || frame['type'] != 'snapshot') {
+        throw StateError('expected active snapshot');
+      }
+      final opening = r.SessionSnapshotEvent.fromJson(id, frame);
+      if (together != null &&
+          Routing.parse(opening.projections.values['federatedHarness']) ==
+              null) {
+        throw StateError('selection missing in active snapshot');
+      }
+      stdout.writeln('Detail: single active follow and route metadata OK.');
+    } finally {
+      await primary.cancel();
+    }
     for (final flag in [true, false]) {
       final ack = frames
           .firstWhere(
@@ -387,20 +454,148 @@ export function apply(ctx) {
           catalog.single.name != 'Tide Fixture') {
         throw StateError('unexpected Together metadata');
       }
+      final native = await c.rpc.call('tideMobile/models', {
+        'request': {
+          'engine': 'dsh',
+          'refresh': false,
+          'native': [
+            {'provider': 'first', 'id': 'tide-dsh'},
+            {'provider': 'second', 'id': 'tide-dsh'},
+          ],
+        },
+      }, const Duration(seconds: 6));
+      if (catalog.single.rememberedEffort != 'low' ||
+          native is! Map ||
+          jsonEncode(native['efforts']) != '["off","high"]' ||
+          jsonEncode(native).contains('hidden')) {
+        throw StateError('Unexpected remembered levels');
+      }
+      stdout.writeln('Desktop model effort memory and provider boundaries OK');
+      final limits = await c.rpc.call('tideMobile/models', {
+        'request': {'engine': 'codex', 'refresh': false, 'quotaOnly': true},
+      }, const Duration(seconds: 8));
+      final windows = Allowance.parse(limits);
+      if (windows.length != 2 ||
+          windows.first.remaining != 78 ||
+          windows.last.remaining != 59 ||
+          jsonEncode(limits).contains('balance')) {
+        throw StateError('Incorrect quota windows');
+      }
       stdout.writeln(
-        'Together catalog and visibility with isolated fixture CLI OK',
+        'Together native quota, percentage filtering and tab-independent suggestions OK',
       );
-      final chosen = await route.select(id, 'codex', model: catalog.single.id);
-      if (chosen.model != 'tide-fixture-model' ||
-          (await page()).rows.single.raw['engine'] != 'codex') {
-        throw StateError('wrong Together model or stale engine');
+      // Watch the real command events on a second stream, exactly like
+      // the conversation page. No prompts are needed to exercise switching.
+      final flow = SessionFlow();
+      final opened = Completer<void>(), switchedBack = Completer<void>();
+      final follow = c.watch(id).listen((e) {
+        if (e is r.SessionSnapshotEvent) {
+          flow.reset(e.events, projections: e.projections);
+          if (!opened.isCompleted) opened.complete();
+        } else if (e is r.SessionLogEvent) {
+          if (flow.apply(e, currentAgent: 'dsh') &&
+              flow.changes.lastOrNull?.to == 'dsh' &&
+              !switchedBack.isCompleted) {
+            switchedBack.complete();
+          }
+        }
+      });
+      try {
+        await opened.future.timeout(const Duration(seconds: 6));
+        final history = flow.changes;
+        if (history.map((e) => e.to).join(',') != 'codex,antigravity,dsh' ||
+            history.any((e) => e.pending)) {
+          throw StateError('Unexpected Together switch snapshot');
+        }
+        stdout.writeln('Together switch history OK');
+        final chosen = await route.select(
+          id,
+          'codex',
+          model: catalog.single.id,
+        );
+        if (chosen.model != 'tide-fixture-model' ||
+            (await page()).rows.single.raw['engine'] != 'codex') {
+          throw StateError('wrong Together model or stale engine');
+        }
+        if (catalog.single.efforts.keys.join(',') != 'low,medium,high' ||
+            catalog.single.defaultEffort != 'medium') {
+          throw StateError(
+            'Together did not expose the fixture model effort options',
+          );
+        }
+        final controlReady = Completer<void>();
+        final highSeen = Completer<void>();
+        final cleared = Completer<void>();
+        final control = c.watchSessionControl().listen((e) {
+          if (e is r.SessionControlBaseline && !controlReady.isCompleted) {
+            controlReady.complete();
+          }
+          if (e is! r.SessionControlProjection ||
+              e.sessionId != id ||
+              e.key != 'federatedHarness') {
+            return;
+          }
+          final selection = Routing.parse(e.value);
+          if (selection?.model != catalog.single.id) return;
+          if (selection!.effort == 'high' && !highSeen.isCompleted) {
+            highSeen.complete();
+          }
+          if (selection.effort == null &&
+              highSeen.isCompleted &&
+              !cleared.isCompleted) {
+            cleared.complete();
+          }
+        });
+        try {
+          await controlReady.future.timeout(const Duration(seconds: 6));
+          final focused = await route.select(
+            id,
+            'codex',
+            model: catalog.single.id,
+            effort: 'high',
+          );
+          await highSeen.future.timeout(const Duration(seconds: 6));
+          final automatic = await route.select(
+            id,
+            'codex',
+            model: catalog.single.id,
+            resetEffort: true,
+          );
+          if (focused.effort != 'high' ||
+              automatic.effort != null ||
+              automatic.model != catalog.single.id) {
+            throw StateError('Together did not confirm effort changes');
+          }
+          stdout.writeln(
+            'Together advertised reasoning levels, set and reset OK',
+          );
+          await cleared.future.timeout(const Duration(seconds: 6));
+          stdout.writeln('Live same-model effort and reset projections OK');
+        } finally {
+          await control.cancel();
+        }
+        final reset = await route.select(id, 'codex', reset: true);
+        if (reset.model != null || reset.agent != 'codex') {
+          throw StateError('Default not restored');
+        }
+        stdout.writeln('Existing Together session model reset OK');
+        await route.select(id, 'dsh');
+        await switchedBack.future.timeout(const Duration(seconds: 6));
+        final completed = flow.changes
+            .skip(history.length)
+            .where((c) => !c.pending)
+            .map((c) => c.to)
+            .toList();
+        if (completed.join(',') != 'codex,dsh' ||
+            flow.changes.last.from != 'codex') {
+          throw StateError('Unexpected Together switch history: $completed');
+        }
+        stdout.writeln(
+          'Live Together switches and model-only deduplication OK',
+        );
+      } finally {
+        await follow.cancel();
       }
-      final reset = await route.select(id, 'codex', reset: true);
-      if (reset.model != null || reset.agent != 'codex') {
-        throw StateError('Default not restored');
-      }
-      stdout.writeln('Existing Together session model reset OK');
-      await route.select(id, 'dsh');
       stdout.writeln(
         'Together model selection and page engine read-back OK. No prompt sent.',
       );
@@ -457,6 +652,12 @@ export function apply(ctx) {
         throughSeq: event['seq'] as int,
         maxMessages: 1,
       );
+      final tail = await c.history(target, maxMessages: 12);
+      if (tail.events.whereType<r.UserMessageEvent>().single.seq !=
+          event['seq']) {
+        throw StateError('tail read lost the current message');
+      }
+      stdout.writeln('Detail: unpinned tail with 12-message cap OK.');
       final input = history.events.whereType<r.UserMessageEvent>().single;
       final ref = input.message.parts.whereType<r.FilePart>().single.attachment;
       final live = await c
@@ -464,6 +665,14 @@ export function apply(ctx) {
           .firstWhere((e) => e is r.SessionSnapshotEvent)
           .timeout(const Duration(seconds: 8));
       final view = r.ChatTranscript()..apply(live);
+      final preview = r.ChatTranscript()..prependHistory(tail);
+      for (final tx in [preview, view]) {
+        final end = tx.events.whereType<r.TurnEndedEvent>().single;
+        if (!togetherAnswered(tx.events as r.SessionLogView, end)) {
+          throw StateError('Together reply not recognized in detail');
+        }
+      }
+      stdout.writeln('Together reply on history and session/follow OK');
       if (view.items
               .whereType<r.UserChatItem>()
               .single
@@ -502,6 +711,47 @@ export function apply(ctx) {
         throw StateError('Workspace delivery corrupted');
       }
       stdout.writeln('Real workspace download verified');
+      // A new or still-building index may legitimately have no hits.
+      await c.searchSessionsPage('tide').timeout(const Duration(seconds: 8));
+      stdout.writeln('Session search completed');
+      if (args.contains('--search')) {
+        for (final (term, field) in [('海边', 'prompt'), ('松阴溪', 'response')]) {
+          SessionHit? result;
+          for (var round = 0; round < 10 && result == null; round++) {
+            if (round > 0) {
+              await Future<void>.delayed(const Duration(seconds: 1));
+            }
+            final page = await searchSessions(c, term, const []).toList();
+            if (page.last is! SearchEnd ||
+                !(page.last as SearchEnd).available) {
+              throw StateError('No desktop search index');
+            }
+            result = page
+                .whereType<SearchBatch>()
+                .expand((batch) => batch.hits)
+                .where((hit) => hit.id == target)
+                .firstOrNull;
+          }
+          if (result == null ||
+              result.field != field ||
+              result.title.isEmpty ||
+              !result.highlights.any(
+                (span) =>
+                    result!.snippet.substring(span.start, span.end) == term,
+              )) {
+            throw StateError('Missing or inaccurate $field excerpt');
+          }
+          final next = await searchSessions(c, term, [target]).toList();
+          if (next.last is! SearchEnd ||
+              next
+                  .whereType<SearchBatch>()
+                  .expand((batch) => batch.hits)
+                  .any((hit) => hit.id == target)) {
+            throw StateError('Search continuation repeated a session');
+          }
+        }
+        stdout.writeln('DSH full-text search, UTF-16 and continuation OK');
+      }
     }
     if (args.contains('--plugin')) {
       final http = HttpClient();

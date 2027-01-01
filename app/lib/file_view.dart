@@ -7,31 +7,28 @@ import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
-import 'package:path_provider/path_provider.dart';
+import 'attachment_cache.dart';
+import 'device.dart';
+import 'download_progress.dart';
 import 'files.dart';
+import 'reading_selection.dart';
+import 'message_links.dart';
+import 'flowchart.dart';
 import 'style.dart';
 import 'together.dart';
 
 const _platform = MethodChannel('cn.idealclover.tide/files');
 
 Future<Directory> _root() async =>
-    Directory('${(await getTemporaryDirectory()).path}/tide-files');
+    Directory('${(await temporaryDirectory()).path}/tide-files');
 
-/// External Android viewers need the file after the intent returns. Purge
-/// those copies and any interrupted transfers when the next process starts.
-Future<void> clearFileCache() async {
+Future<bool> maintainFileCache({bool clear = false}) async {
   try {
-    final dir = await _root();
-    if (!await dir.exists()) return;
-    final cutoff = DateTime.now().subtract(const Duration(hours: 1));
-    await for (final entry in dir.list(followLinks: false)) {
-      if (entry is Directory &&
-          (await entry.stat()).modified.isBefore(cutoff)) {
-        await FileTransfer.discard(entry);
-      }
-    }
+    return await AttachmentCache(
+      await _root(),
+    ).trim(startup: !clear, clear: clear);
   } catch (_) {
-    // Cache eviction is best effort, including during platform startup.
+    return false;
   }
 }
 
@@ -126,9 +123,11 @@ class FileViewer extends StatefulWidget {
     required this.client,
     required this.sessionId,
     required this.file,
+    this.scope,
     this.save = false,
   });
   final r.DshClient? client;
+  final String? scope;
   final String sessionId;
   final SessionFile file;
   final bool save;
@@ -138,7 +137,10 @@ class FileViewer extends StatefulWidget {
 
 class _FileViewerState extends State<FileViewer> {
   FileTransfer? job;
-  File? local;
+  AttachmentCopy? copy;
+  File? get local => copy?.file;
+  Timer? reveal;
+  bool showActivity = false, fetching = false;
   int received = 0;
   int? total;
   String? text, failure, feedback;
@@ -161,38 +163,66 @@ class _FileViewerState extends State<FileViewer> {
       failure = null;
       received = 0;
       total = file.size;
+      showActivity = fetching = false;
     });
-    File? result;
+    reveal = Timer(const Duration(milliseconds: 160), () {
+      if (mounted) setState(() => showActivity = true);
+    });
+    AttachmentCopy? result;
     try {
       final target = await _root();
-      result = await work.fetch(target, (count, size) {
-        if (mounted) {
-          setState(() {
-            received = count;
-            total = size;
-          });
-        }
-      });
-      final bytes = await result.length();
+      result = await AttachmentCache(target).open(
+        work,
+        scope: widget.scope,
+        restore: Platform.isAndroid ? _restore : null,
+        onDownload: () {
+          if (mounted) setState(() => fetching = true);
+        },
+        progress: (count, size) {
+          if (mounted) {
+            setState(() {
+              received = count;
+              total = size ?? total;
+            });
+          }
+        },
+      );
+      final bytes = await result.file.length();
       if (file.text && bytes <= 512 * 1024) {
         try {
-          text = await result.readAsString(encoding: utf8);
+          text = await result.file.readAsString(encoding: utf8);
         } on FormatException {
           text = null;
         }
       }
-      if (!mounted) return;
+      if (!mounted || work.canceled) return;
       setState(() {
-        local = result;
+        copy = result;
         total = bytes;
       });
+      reveal?.cancel();
       if (widget.save || !inline) await native(widget.save);
     } catch (e) {
-      if (mounted) setState(() => failure = _transferError(e));
-    } finally {
-      if (result != null && local == null) {
-        await FileTransfer.discard(result.parent);
+      if (mounted && !work.canceled) {
+        setState(() => failure = _transferError(e));
       }
+    } finally {
+      reveal?.cancel();
+      if (result != null && copy == null) await result.release();
+    }
+  }
+
+  Future<bool> _restore(String key, File target) async {
+    try {
+      return await _platform.invokeMethod<bool>('restoreDownload', {
+            'key': key,
+            'path': target.path,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
     }
   }
 
@@ -213,24 +243,38 @@ class _FileViewerState extends State<FileViewer> {
     };
   }
 
-  Future<void> native(bool save) async {
+  Future<void> native(bool save, {bool choose = false}) async {
     if (nativeBusy || local == null) return;
     setState(() {
       nativeBusy = true;
       feedback = null;
     });
     try {
-      final ok = await _platform.invokeMethod<bool>(save ? 'save' : 'open', {
-        'path': local!.path,
-      });
-      if (!save && ok == true && Platform.isAndroid) handedOff = true;
+      final args = {'path': local!.path, 'key': ?copy?.key};
+      Map<String, dynamic>? exported;
+      if (save && !choose && Platform.isAndroid) {
+        exported = await _platform.invokeMapMethod<String, dynamic>(
+          'download',
+          args,
+        );
+        if (!mounted || job?.canceled == true) return;
+      }
+      // Older Android versions and the other platforms use their system picker.
+      final ok =
+          exported != null ||
+          await _platform.invokeMethod<bool>(save ? 'save' : 'open', args) ==
+              true;
+      if (!save && ok && (Platform.isAndroid || harmony)) {
+        handedOff = true;
+      }
       if (!mounted) return;
-      if (ok == true && save) {
-        if (widget.save) {
+      if (ok && save) {
+        final message = exported == null
+            ? '文件已保存'
+            : '${exported['existing'] == true ? '文件已在' : '已保存到'} 下载/潮信/${exported['name']}';
+        context.tell(message);
+        if (widget.save && ModalRoute.isCurrentOf(context) == true) {
           Navigator.of(context).pop();
-          context.tell('文件已保存');
-        } else {
-          context.tell('文件已保存');
         }
       }
     } on PlatformException catch (e) {
@@ -239,21 +283,28 @@ class _FileViewerState extends State<FileViewer> {
         () => feedback = e.code == 'no_viewer'
             ? '没有可用的查看器，可以先保存文件。'
             : save
-            ? '保存失败，请换一个位置重试。'
+            ? (Platform.isAndroid
+                  ? '未能保存，请检查空间或点右上角另存为。'
+                  : '未能保存，请检查空间或换个位置重试。')
             : '无法直接打开，可以先保存文件。',
       );
     } finally {
-      if (mounted) setState(() => nativeBusy = false);
+      if (mounted) {
+        setState(() => nativeBusy = false);
+      } else {
+        await copy?.release(external: handedOff);
+      }
     }
   }
 
   @override
   void dispose() {
     job?.canceled = true;
+    reveal?.cancel();
     final cached = local;
-    if (cached != null && !handedOff && !nativeBusy) {
+    if (cached != null) {
       if (file.picture) unawaited(FileImage(cached).evict());
-      unawaited(FileTransfer.discard(cached.parent));
+      if (!nativeBusy) unawaited(copy?.release(external: handedOff));
     }
     super.dispose();
   }
@@ -278,16 +329,23 @@ class _FileViewerState extends State<FileViewer> {
       if (text!.isEmpty) return const Center(child: Text('空文件'));
       return SingleChildScrollView(
         padding: const EdgeInsets.all(18),
-        child: file.ext == 'md' || file.ext == 'markdown'
-            ? MarkdownBody(
-                data: text!,
-                selectable: true,
-                imageBuilder: (_, _, alt) => Text(alt ?? '图片'),
-                styleSheet: MarkdownStyleSheet.fromTheme(
-                  Theme.of(ctx),
-                ).copyWith(p: ctx.t.bodyLarge),
-              )
-            : SelectableText(text!, style: ctx.t.bodyMedium),
+        child: ReadingSelection(
+          child: file.diagram
+              ? FlowchartBlock(text!)
+              : file.ext == 'md' || file.ext == 'markdown'
+              ? MarkdownBody(
+                  blockSyntaxes: flowchartFences,
+                  inlineSyntaxes: contentLinkSyntaxes,
+                  onTapLink: (_, href, _) => followContentLink(ctx, href),
+                  builders: flowchartBuilders,
+                  data: text!,
+                  imageBuilder: (_, _, alt) => Text(alt ?? '图片'),
+                  styleSheet: MarkdownStyleSheet.fromTheme(
+                    Theme.of(ctx),
+                  ).copyWith(p: ctx.t.bodyLarge),
+                )
+              : Text(text!, style: ctx.t.bodyMedium),
+        ),
       );
     }
     return Center(
@@ -316,113 +374,139 @@ class _FileViewerState extends State<FileViewer> {
   @override
   Widget build(BuildContext ctx) {
     final done = local != null;
+    final exporting = widget.save && nativeBusy && Platform.isAndroid;
     final fraction = total != null && total! > 0
         ? (received / total!).clamp(0.0, 1.0)
         : null;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(file.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-      ),
-      body: SafeArea(
-        child: centered(
-          Column(
-            children: [
-              Expanded(
-                child: done
-                    ? preview(ctx, local!)
-                    : Center(
-                        child: SingleChildScrollView(
-                          padding: const EdgeInsets.all(24),
+    return PopScope(
+      onPopInvokedWithResult: (popped, _) {
+        if (popped) {
+          job?.canceled = true;
+          reveal?.cancel();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(file.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          actions: [
+            if (done && Platform.isAndroid)
+              IconButton(
+                tooltip: '另存为',
+                onPressed: nativeBusy ? null : () => native(true, choose: true),
+                icon: const Icon(CupertinoIcons.folder_badge_plus, size: 21),
+              ),
+          ],
+        ),
+        body: SafeArea(
+          child: centered(
+            Column(
+              children: [
+                Expanded(
+                  child: exporting
+                      ? const Center(
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              if (failure == null) ...[
-                                const TideActivity(markSize: 54),
-                                const SizedBox(height: 18),
-                                Text('正在下载', style: ctx.t.titleMedium),
-                                const SizedBox(height: 8),
-                                Text(
-                                  [
-                                    readableBytes(received),
-                                    if (total != null) readableBytes(total!),
-                                  ].join(' / '),
-                                  style: ctx.t.bodySmall,
-                                ),
-                                if (fraction != null)
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      30,
-                                      14,
-                                      30,
-                                      8,
-                                    ),
-                                    child: LinearProgressIndicator(
-                                      value: fraction,
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                  ),
-                                TextButton(
-                                  onPressed: () => Navigator.pop(ctx),
-                                  child: const Text('取消下载'),
-                                ),
-                              ] else ...[
-                                Icon(
-                                  CupertinoIcons.doc,
-                                  color: ctx.c.primary,
-                                  size: 36,
-                                ),
-                                const SizedBox(height: 14),
-                                Text(failure!, textAlign: TextAlign.center),
-                                const SizedBox(height: 12),
-                                OutlinedButton(
-                                  onPressed: load,
-                                  child: const Text('重试'),
-                                ),
-                              ],
+                              TideActivity(),
+                              SizedBox(height: 14),
+                              Text('正在保存文件'),
                             ],
                           ),
-                        ),
-                      ),
-              ),
-              if (done) ...[
-                const Divider(),
-                if (feedback != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Text(feedback!, style: ctx.t.bodySmall),
-                  ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: nativeBusy ? null : () => native(false),
-                          child: Text(
-                            Platform.isIOS ? '系统预览' : '其他应用',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                        )
+                      : done
+                      ? preview(ctx, local!)
+                      : Center(
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (failure != null) ...[
+                                  Icon(
+                                    CupertinoIcons.doc,
+                                    color: ctx.c.primary,
+                                    size: 36,
+                                  ),
+                                  const SizedBox(height: 14),
+                                  Text(failure!, textAlign: TextAlign.center),
+                                  const SizedBox(height: 12),
+                                  OutlinedButton(
+                                    onPressed: load,
+                                    child: const Text('重试'),
+                                  ),
+                                ] else if (showActivity) ...[
+                                  Text(
+                                    !fetching
+                                        ? '正在打开文件'
+                                        : fraction == 1
+                                        ? '正在核对文件'
+                                        : '正在下载',
+                                    style: ctx.t.titleMedium,
+                                  ),
+                                  const SizedBox(height: 14),
+                                  if (fetching)
+                                    ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        maxWidth: 360,
+                                      ),
+                                      child: DownloadProgress(
+                                        received: received,
+                                        total: total,
+                                      ),
+                                    )
+                                  else
+                                    const TideActivity(),
+                                  const SizedBox(height: 14),
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(ctx),
+                                    child: Text(fetching ? '取消下载' : '取消'),
+                                  ),
+                                ],
+                              ],
+                            ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: FilledButton(
-                          onPressed: nativeBusy ? null : () => native(true),
-                          child: const Text(
-                            '保存到手机',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
                 ),
+                if (done && !exporting) ...[
+                  const Divider(),
+                  if (feedback != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(feedback!, style: ctx.t.bodySmall),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: nativeBusy ? null : () => native(false),
+                            child: Text(
+                              Platform.isIOS ? '系统预览' : '其他应用',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: FilledButton(
+                            onPressed: nativeBusy ? null : () => native(true),
+                            child: Text(
+                              nativeBusy ? '处理中…' : '保存到手机',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
+            width: 940,
           ),
-          width: 940,
         ),
       ),
     );

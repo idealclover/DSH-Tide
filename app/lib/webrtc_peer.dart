@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:dsh_remote/dsh_remote.dart' as remote;
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'local_ice.dart';
 
 /// [remote.RemotePeerConnector] over flutter_webrtc (libwebrtc): the
 /// DataChannel that carries DSH Remote's direct path (LAN / P2P / TURN).
@@ -51,9 +52,7 @@ class _FlutterPeer implements remote.RemotePeerConnection {
     _pc
       ..onIceCandidate = (candidate) {
         if (!_closed && candidate.candidate != null) {
-          _handlers.onIceCandidate(
-            (candidate.toMap() as Map).cast<String, Object?>(),
-          );
+          _ice.candidate((candidate.toMap() as Map).cast<String, Object?>());
         }
       }
       ..onConnectionState = (state) {
@@ -72,6 +71,10 @@ class _FlutterPeer implements remote.RemotePeerConnection {
 
   final RTCPeerConnection _pc;
   final remote.RemotePeerHandlers _handlers;
+  late final _ice = LocalIce(
+    _handlers.onIceCandidate,
+    () async => (await _pc.getLocalDescription())?.sdp,
+  );
   RTCDataChannel? _channel;
   bool _closed = false;
   Future<void>? _releasing;
@@ -103,7 +106,10 @@ class _FlutterPeer implements remote.RemotePeerConnection {
     channel
       ..onDataChannelState = (state) {
         if (_closed) return;
-        if (state == RTCDataChannelState.RTCDataChannelOpen) _handlers.onOpen();
+        if (state == RTCDataChannelState.RTCDataChannelOpen) {
+          _ice.close();
+          _handlers.onOpen();
+        }
         if (state == RTCDataChannelState.RTCDataChannelClosed) {
           _end('DataChannel closed');
         }
@@ -123,6 +129,9 @@ class _FlutterPeer implements remote.RemotePeerConnection {
     _checkOpen();
     await _pc.setLocalDescription(offer);
     _checkOpen();
+    if (_handlers.iceTransportPolicy == remote.RemoteIceTransportPolicy.all) {
+      _ice.afterOffer();
+    }
     return offer.sdp!;
   }
 
@@ -167,6 +176,7 @@ class _FlutterPeer implements remote.RemotePeerConnection {
   Future<void> _release() => _releasing ??= _disposePeer();
 
   Future<void> _disposePeer() async {
+    _ice.close();
     _channel = null;
     try {
       await _pc.close();

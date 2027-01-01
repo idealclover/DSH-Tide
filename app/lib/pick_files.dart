@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:path_provider/path_provider.dart';
+import 'device.dart';
 import 'files.dart';
 import 'outgoing.dart';
 import 'style.dart';
@@ -36,10 +36,13 @@ Future<List<DraftFile>> pickFiles(BuildContext context) async {
   if (mode == null) return const [];
   final selected = <DraftFile>[];
   try {
-    if (mode == _Pick.files) {
-      final rows = await const MethodChannel(
-        'cn.idealclover.tide/files',
-      ).invokeListMethod<Object?>('pick');
+    if (harmony || mode == _Pick.files) {
+      final rows = await const MethodChannel('cn.idealclover.tide/files')
+          .invokeListMethod<Object?>(switch (mode) {
+            _Pick.images => 'images',
+            _Pick.camera => 'camera',
+            _Pick.files => 'pick',
+          });
       for (final item in rows?.whereType<Map>() ?? const <Map>[]) {
         selected.add(
           await DraftFile.inspect(
@@ -64,9 +67,7 @@ Future<List<DraftFile>> pickFiles(BuildContext context) async {
                 imageQuality: 94,
               ),
             ];
-      final root = Directory(
-        '${(await getTemporaryDirectory()).path}/tide-files',
-      );
+      final root = Directory('${(await temporaryDirectory()).path}/tide-files');
       await root.create(recursive: true);
       for (final photo in photos) {
         final dir = await root.createTemp('draft-');
@@ -109,6 +110,43 @@ Future<List<DraftFile>> pickFiles(BuildContext context) async {
     }
     return const [];
   }
+}
+
+/// Null keeps the complete draft in the editor. Conversion is opt-in and
+/// applies to this submission only, never to the cached originals.
+Future<bool?> choosePhotoMode(BuildContext context, PhotoBudget budget) {
+  String mib(int bytes) => (bytes / (1024 * 1024)).toStringAsFixed(1);
+  final summary = '共 ${budget.images} 张图片，发送时约需 ${mib(budget.bytes)} MiB。';
+  final reason = budget.overLimit
+      ? '当前连接上限为 ${mib(budget.limit)} MiB。'
+      : '同时处理较多大图可能让手机卡顿。';
+  return showAdaptiveDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog.adaptive(
+      title: Text(budget.overLimit ? '图片总量超出上限' : '这组图片比较大'),
+      content: SingleChildScrollView(
+        child: Text(
+          '$summary$reason\n\n返回后可移除部分图片，分批发送。${budget.canStage ? '改作文件会保留原图，但助手可能无法直接看图。' : ''}',
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('返回分批'),
+        ),
+        if (!budget.overLimit)
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('仍发图片'),
+          ),
+        if (budget.canStage)
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('改作文件'),
+          ),
+      ],
+    ),
+  );
 }
 
 class DraftFiles extends StatelessWidget {

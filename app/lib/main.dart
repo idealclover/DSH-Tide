@@ -11,11 +11,14 @@ import 'package:flutter/foundation.dart'
     show LicenseRegistry, LicenseEntryWithLineBreaks;
 import 'connect.dart';
 import 'entrance.dart';
-import 'package:url_launcher/url_launcher.dart';
+import 'device.dart';
 import 'desk.dart';
+import 'alerts.dart';
 import 'style.dart';
 import 'demo.dart';
 import 'home.dart';
+import 'host_preferences.dart';
+import 'network_wakeup.dart';
 import 'file_view.dart';
 
 void main() {
@@ -39,7 +42,7 @@ void main() {
   });
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   runApp(const TideApp());
-  unawaited(clearFileCache());
+  unawaited(maintainFileCache());
 }
 
 class TideApp extends StatelessWidget {
@@ -91,9 +94,18 @@ class Gate extends StatefulWidget {
 
 class _GateState extends State<Gate> with WidgetsBindingObserver {
   static const _network = MethodChannel('cn.idealclover.tide/network');
-  Timer? _networkDebounce;
+  late final _networkWakeup = NetworkWakeup(({required changed}) {
+    if (!mounted) return;
+    final current = desk;
+    if (current != null) {
+      unawaited(current.resume(networkChanged: changed));
+    } else if (changed) {
+      // Initial connection has no Desk until the first ready event.
+      account?.networkChanged();
+    }
+  });
   bool foreground = true;
-  final vault = Vault();
+  final r.SecretStore vault = harmony ? HarmonyVault() : Vault();
   final server = TextEditingController(text: r.defaultRemoteServer.origin);
   final email = TextEditingController(), password = TextEditingController();
   r.RemoteAccount? account;
@@ -111,11 +123,7 @@ class _GateState extends State<Gate> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _network.setMethodCallHandler((call) async {
-      if (call.method != 'changed' || !foreground || !mounted) return;
-      _networkDebounce?.cancel();
-      _networkDebounce = Timer(const Duration(milliseconds: 320), () {
-        if (mounted && foreground) desk?.resume();
-      });
+      if (mounted && call.method == 'changed') _networkWakeup.changed();
     });
     if (const bool.fromEnvironment('TIDE_PREVIEW')) {
       desk = SampleDesk(signOut: leave);
@@ -138,7 +146,7 @@ class _GateState extends State<Gate> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _networkDebounce?.cancel();
+    _networkWakeup.dispose();
     _network.setMethodCallHandler(null);
     desk?.dispose();
     login?.cancel();
@@ -154,10 +162,8 @@ class _GateState extends State<Gate> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (pairing != null) pairing!.paused = state != AppLifecycleState.resumed;
     foreground = state == AppLifecycleState.resumed;
-    if (foreground) {
-      _networkDebounce?.cancel();
-      desk?.resume();
-    }
+    desk?.setForeground(foreground);
+    _networkWakeup.visibility(foreground);
   }
 
   void update() {
@@ -189,12 +195,22 @@ class _GateState extends State<Gate> with WidgetsBindingObserver {
     return account = r.RemoteAccount(
       secrets: vault,
       serverUrl: origin,
-      deviceName: '潮信 · ${Platform.isIOS ? "iPhone" : "Android"}',
-      platform: Platform.isIOS ? 'dsh-app-ios' : 'dsh-app-android',
+      deviceName:
+          '潮信 · ${harmony
+              ? "HarmonyOS"
+              : Platform.isIOS
+              ? "iPhone"
+              : "Android"}',
+      platform: harmony
+          ? 'dsh-app-ohos'
+          : Platform.isIOS
+          ? 'dsh-app-ios'
+          : 'dsh-app-android',
       compactHistory: true,
+      allowLanRetry: () => mounted && foreground && !harmony,
       directTimeout: const Duration(seconds: 4),
       iceServersTimeout: const Duration(seconds: 5),
-      peerConnector: flutterPeerConnector,
+      peerConnector: harmony ? null : flutterPeerConnector,
     );
   }
 
@@ -205,10 +221,12 @@ class _GateState extends State<Gate> with WidgetsBindingObserver {
       if (revoke) {
         await account!.logout();
         await vault.delete('kite.origin');
+        unawaited(maintainFileCache(clear: true));
       } else {
         await account!.disconnectHost(old.host!.id);
       }
       await vault.delete('kite.last');
+      await old.alerts?.clearDelivered();
     }
     if (!mounted) return;
     old.removeListener(_loaded);
@@ -281,6 +299,21 @@ class _GateState extends State<Gate> with WidgetsBindingObserver {
     final key =
         'tide.copies.${Uri.encodeComponent(a.serverUrl.origin)}.${h.id}';
     var extras = false, split = true;
+    TideAlerts? alerts;
+    HostPreferences? preferences;
+    String? lastWorkspace;
+    try {
+      final user = await a.currentUser();
+      if (user != null) preferences = HostPreferences(vault, user, h);
+    } catch (_) {}
+    if (preferences != null) {
+      try {
+        lastWorkspace = await preferences.readWorkspace();
+      } catch (_) {}
+      try {
+        alerts = await TideAlerts.connect(preferences);
+      } catch (_) {}
+    }
     try {
       extras = await vault.read(key) == 'true';
       split = await vault.read('tide.layout') != 'full';
@@ -293,15 +326,21 @@ class _GateState extends State<Gate> with WidgetsBindingObserver {
     desk = Desk(
       h.name,
       client: c,
+      alerts: alerts,
       host: h,
+      attachmentScope: preferences?.scope,
       account: a,
       signOut: leave,
       showExtra: extras,
       saveExtra: (v) => vault.write(key, v.toString()),
       splitPreferred: split,
       saveSplit: (v) => vault.write('tide.layout', v ? 'split' : 'full'),
+      lastWorkspace: lastWorkspace,
+      saveWorkspace: preferences?.saveWorkspace,
     );
+    unawaited(alerts?.attach());
     desk!
+      ..setForeground(foreground)
       ..addListener(_loaded)
       ..start();
   }
@@ -377,10 +416,7 @@ class _GateState extends State<Gate> with WidgetsBindingObserver {
         final result = pending.result;
         unawaited(result.then<void>((_) {}, onError: (Object _) {}));
         if (pending.loginUrl.scheme != 'https' ||
-            !await launchUrl(
-              pending.loginUrl,
-              mode: LaunchMode.externalApplication,
-            )) {
+            !await openExternal(pending.loginUrl)) {
           pending.cancel();
           throw const Issue('无法打开安全登录页面，请检查服务器。');
         }

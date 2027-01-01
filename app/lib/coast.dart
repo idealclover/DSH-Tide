@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 part 'tide_mark.g.dart';
 part 'whale.dart';
+part 'download_wave.dart';
 
 // G3's sea and sky are light accents. Use deeper teal under white text.
 const ocean = Color(0xff00766e);
@@ -406,6 +407,22 @@ class SkiffPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     canvas.scale(size.width / 34, size.height / 37);
+    _paintBoat(canvas);
+    canvas.drawPath(
+      Path()
+        ..moveTo(2, 33)
+        ..cubicTo(11, 28, 20, 37, 32, 32),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2
+        ..strokeCap = StrokeCap.round
+        ..color = teal.withValues(alpha: .68),
+    );
+  }
+
+  // The download indicator supplies its own waterline. On this 34 × 37
+  // grid the hull spans x = 2..32, with the keel at y = 29.
+  void _paintBoat(Canvas canvas) {
     void fill(Path p, Color c) => canvas.drawPath(p, Paint()..color = c);
     fill(
       Path()
@@ -431,16 +448,6 @@ class SkiffPainter extends CustomPainter {
         ..lineTo(9, 29)
         ..close(),
       dark ? Colors.white : const Color(0xff063d49),
-    );
-    canvas.drawPath(
-      Path()
-        ..moveTo(2, 33)
-        ..cubicTo(11, 28, 20, 37, 32, 32),
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2
-        ..strokeCap = StrokeCap.round
-        ..color = teal.withValues(alpha: .68),
     );
   }
 

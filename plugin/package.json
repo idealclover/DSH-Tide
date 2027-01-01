@@ -1,11 +1,11 @@
 {
   "name": "dsh-tide",
-  "version": "0.6.0",
+  "version": "0.10.1",
   "private": true,
   "type": "module",
   "description": "潮信 · 管理 DSH Remote 的手机连接与 Together 引擎",
   "engines": {
-    "dsh": "^0.3.0-rc.4"
+    "dsh": "^0.3.0-rc.4 || ^0.4.0-rc.1"
   },
   "exports": {
     ".": "./index.js",

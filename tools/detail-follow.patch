@@ -1,0 +1,93 @@
+diff --git a/packages/dsh_client/lib/src/session_api.dart b/packages/dsh_client/lib/src/session_api.dart
+--- a/packages/dsh_client/lib/src/session_api.dart
++++ b/packages/dsh_client/lib/src/session_api.dart
+@@ -18,6 +18,7 @@
+ import 'json.dart';
+ import 'models.dart';
+ import 'mux.dart';
++import 'plugins_api.dart' show compareSemver;
+ import 'rpc.dart';
+ import 'rpc_envelope.dart';
+ import 'workspace_upload.dart';
+@@ -78,6 +79,7 @@
+   const WatchOptions({
+     this.assistantStream = true,
+     this.activate = false,
++    this.activateOnOpen = false,
+     this.activationAllowed,
+     this.onActivationChecked,
+     this.turnWindow = const TurnWindow(50, 2),
+@@ -91,6 +93,10 @@
+   /// Request activation on a confirmed compatible Host. Passive readers keep
+   /// this false. Unknown releases and carriers without release evidence omit it.
+   final bool activate;
++
++  /// For an explicitly opened detail on a known compatible remote Host,
++  /// combine activation with the primary snapshot. Other readers stay passive.
++  final bool activateOnOpen;
+ 
+   /// Rechecked after discovery and on every reconnect. A screen can revoke
+   /// its interaction intent while a capability read is in flight.
+@@ -694,11 +700,12 @@
+ 
+   /// `session/page`: events strictly before [beforeSeq] (when given), or the
+   /// tail page ending exactly at [throughSeq]. [throughSeq] is the newest seq
+-  /// you hold (the follow cursor); pass the oldest seq you hold as
++  /// you hold (the follow cursor). Omit it for a preview at the current tail.
++  /// Pass the oldest seq you hold as
+   /// [beforeSeq] to load older history.
+   Future<HistoryPage> history(
+     String sessionId, {
+-    required int throughSeq,
++    int? throughSeq,
+     int? beforeSeq,
+     int? maxMessages,
+     TurnWindow? turnWindow,
+@@ -707,7 +714,7 @@
+       await rpc.call('session/page', {
+         'request': {
+           'address': sessionAddressOf(sessionId),
+-          'throughSeq': throughSeq,
++          'throughSeq': ?throughSeq,
+           'beforeSeq': ?beforeSeq,
+           'maxMessages': ?maxMessages,
+           if (turnWindow != null) 'turnWindow': turnWindow.toJson(),
+@@ -1215,7 +1222,17 @@
+     }
+   }
+ 
+-  Map<String, Object?> _followRequest() => {
++  bool _activateOnOpen() {
++    final version = client.carrier.hostVersion;
++    return options.activate && options.activateOnOpen &&
++        options.onActivationChecked == null && version != null &&
++        compareSemver(version, '0.2.2-alpha.2') >= 0 &&
++        client.sessionAddressOf(sessionId)['kind'] == 'session' &&
++        (options.activationAllowed?.call() ?? true);
++  }
++
++  Map<String, Object?> _followRequest(bool activate) => {
++    if (activate) 'activate': true,
+     'address': client.sessionAddressOf(sessionId),
+     if (options.assistantStream) 'assistantStream': true,
+     if (options.maxMessages != null) 'maxMessages': options.maxMessages,
+@@ -1302,7 +1319,9 @@
+       if (_stopped) break;
+       MuxStream? stream;
+       try {
+-        stream = client.mux.open('session/follow', {'request': _followRequest()});
++        final activating = _activateOnOpen();
++        if (_stopped || !epoch.isCurrent || !identical(client.mux.generation, _epochGeneration)) continue;
++        stream = client.mux.open('session/follow', {'request': _followRequest(activating)});
+         _current = stream;
+         var opened = false;
+         await for (final item in stream.items) {
+@@ -1312,7 +1331,7 @@
+             if (first is! SessionSnapshotEvent) throw const _Resync('follow opened without snapshot');
+             await _onSnapshot(first);
+             opened = true;
+-            if (options.activate) {
++            if (options.activate && !activating) {
+               unawaited(
+                 client.activateSessionForInteraction(
+                   sessionId,

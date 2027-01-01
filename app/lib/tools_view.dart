@@ -14,7 +14,7 @@ class WorkBlock {
   String get key => 'work-${tools.first.key}';
 }
 
-List<Object> foldWork(Iterable<r.ChatItem> input) {
+List<Object> foldWork(Iterable<Object> input, {List<r.ChatItem>? openGroup}) {
   final output = <Object>[];
   final pending = <r.ChatItem>[];
   void flush() {
@@ -27,6 +27,11 @@ List<Object> foldWork(Iterable<r.ChatItem> input) {
   }
 
   for (final line in input) {
+    if (line is! r.ChatItem) {
+      flush();
+      output.add(line);
+      continue;
+    }
     if (line is r.AssistantChatItem && line.text.trim().isEmpty) continue;
     if (line is r.ToolChatItem ||
         line is r.AssistantChatItem &&
@@ -39,7 +44,12 @@ List<Object> foldWork(Iterable<r.ChatItem> input) {
       output.add(line);
     }
   }
-  flush();
+  // A streaming tool may still join this group across the durable boundary.
+  if (openGroup == null) {
+    flush();
+  } else {
+    openGroup.addAll(pending);
+  }
   return output;
 }
 
@@ -218,6 +228,7 @@ class WorkSummary extends StatefulWidget {
 class _WorkSummaryState extends State<WorkSummary> {
   static const batch = 6;
   int shown = 0;
+  late final _details = GlobalKey();
   WorkBlock get block => widget.block;
 
   @override
@@ -235,13 +246,31 @@ class _WorkSummaryState extends State<WorkSummary> {
     final scroll = Scrollable.maybeOf(context)?.position;
     final box = context.findRenderObject() as RenderBox?;
     final anchor = box?.localToGlobal(Offset.zero).dy;
+    // In a reversed sliver the current offset still includes the details.
+    // Once removed, the header may be outside the cache and its transform
+    // no longer finite. Compensate while both it and the panel are laid out.
+    final collapse = count == 0;
+    if (collapse &&
+        scroll != null &&
+        scroll.axisDirection == AxisDirection.up &&
+        scroll.hasPixels &&
+        scroll.hasContentDimensions) {
+      final height = _details.currentContext?.size?.height ?? 0;
+      final target = (scroll.pixels - height).clamp(
+        scroll.minScrollExtent,
+        scroll.maxScrollExtent,
+      );
+      if ((target - scroll.pixels).abs() > .5) scroll.jumpTo(target);
+    }
     setState(() => shown = count);
     PageStorage.maybeOf(
       context,
     )?.writeState(context, count, identifier: block.key);
-    if (scroll == null ||
+    if (collapse ||
+        scroll == null ||
         scroll.axisDirection != AxisDirection.up ||
-        anchor == null) {
+        anchor == null ||
+        !anchor.isFinite) {
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -251,8 +280,12 @@ class _WorkSummaryState extends State<WorkSummary> {
           !scroll.hasContentDimensions) {
         return;
       }
-      final next = (scroll.pixels + anchor - box.localToGlobal(Offset.zero).dy)
-          .clamp(scroll.minScrollExtent, scroll.maxScrollExtent);
+      final moved = box.localToGlobal(Offset.zero).dy;
+      if (!moved.isFinite) return;
+      final next = (scroll.pixels + anchor - moved).clamp(
+        scroll.minScrollExtent,
+        scroll.maxScrollExtent,
+      );
       if ((next - scroll.pixels).abs() > .5) scroll.jumpTo(next);
     });
   }
@@ -315,6 +348,7 @@ class _WorkSummaryState extends State<WorkSummary> {
         ),
         if (open)
           TweenAnimationBuilder<double>(
+            key: _details,
             duration: ctx.motion(170),
             curve: Curves.easeOut,
             tween: Tween(begin: 0, end: 1),

@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "潮信 · DSH-Tide"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "连接电脑上的 DeepSeek Harness"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "潮信"
+    }
+  ]
+}

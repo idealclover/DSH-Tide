@@ -47,6 +47,7 @@ class FakeRtcNetwork {
   final List<FakeClientPeer> clients = [];
   final Map<String, FakeClientPeer> _byOffer = {};
   int _ids = 0;
+  bool suppressLocalIce = false;
 
   /// The [RemotePeerConnector] the client uses.
   Future<RemotePeerConnection> connector(List<RemoteIceServer> servers, RemotePeerHandlers handlers) async {
@@ -89,6 +90,7 @@ class FakeClientPeer implements RemotePeerConnection {
     final offer = 'v=0 fake-offer-$id';
     network._byOffer[offer] = this;
     // Real stacks may report candidates before the offer call returns.
+    if (network.suppressLocalIce) return offer;
     handlers.onIceCandidate({
       'candidate': 'candidate:1 1 udp 2122260223 192.168.1.20 5000$id typ host',
       'sdpMid': '0',

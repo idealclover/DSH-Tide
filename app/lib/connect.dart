@@ -8,10 +8,18 @@ import 'package:dsh_remote/dsh_remote.dart' as r;
 import 'about.dart';
 import 'style.dart';
 import 'desk.dart';
+import 'device.dart';
 
 enum ImportMethod { scan, gallery, paste }
 
 Future<String?> readCode(BuildContext ctx, ImportMethod method) async {
+  if (harmony && method != ImportMethod.paste) {
+    final value = await tideDevice.invokeMethod<String>(
+      method == ImportMethod.scan ? 'scan' : 'decode',
+    );
+    if (value == '') throw const Issue('没有识别到配对码，请换一张图片。');
+    return value;
+  }
   switch (method) {
     case ImportMethod.scan:
       return ctx.push<String>(const Scanner());

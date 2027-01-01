@@ -18,6 +18,7 @@ import 'errors.dart';
 import 'json.dart';
 import 'models.dart';
 import 'mux.dart';
+import 'plugins_api.dart' show compareSemver;
 import 'rpc.dart';
 import 'rpc_envelope.dart';
 import 'workspace_upload.dart';
@@ -78,6 +79,7 @@ class WatchOptions {
   const WatchOptions({
     this.assistantStream = true,
     this.activate = false,
+    this.activateOnOpen = false,
     this.activationAllowed,
     this.onActivationChecked,
     this.turnWindow = const TurnWindow(50, 2),
@@ -91,6 +93,10 @@ class WatchOptions {
   /// Request activation on a confirmed compatible Host. Passive readers keep
   /// this false. Unknown releases and carriers without release evidence omit it.
   final bool activate;
+
+  /// For an explicitly opened detail on a known compatible remote Host,
+  /// combine activation with the primary snapshot. Other readers stay passive.
+  final bool activateOnOpen;
 
   /// Rechecked after discovery and on every reconnect. A screen can revoke
   /// its interaction intent while a capability read is in flight.
@@ -433,21 +439,39 @@ class DshClient {
   Future<List<({String sessionId, String snippet})>> searchSessions(String query) async =>
       (await searchSessionsPage(query)).items;
 
-  /// `session/search`: the Host's ranked search over current user and
-  /// assistant message text, one hit per session (best match first) with a
-  /// plain-text, whitespace-normalized snippet of at most 240 code points.
-  /// At most 20 hits; [hasMore] when the Host cut the list. Matching is FTS5
-  /// `unicode61` tokens/phrases, so a CJK query only hits a whole run between
-  /// punctuation. The index is opt-in on the Host: the stock `dsh web` profile
-  /// mounts it with `openAt: never` and the call fails with `gateway/internal`
-  /// ("session search is disabled ..."). An empty or >500-char query is
-  /// `gateway/bad-request`.
+  /// A Remote bridge translates the original unary search. Direct 0.4 Hosts
+  /// expose only a bounded stream of matches followed by a required done frame.
   Future<({List<({String sessionId, String snippet})> items, bool hasMore})> searchSessionsPage(String query) async {
-    final value = asMapOrEmpty(
-      await rpc.call('session/search', {
+    Map<String, Object?> value;
+    try {
+      value = asMapOrEmpty(await rpc.call('session/search', {
         'request': {'query': query},
-      }),
-    );
+      }));
+    } catch (error) {
+      if (carrier is! DshHttpCarrier || !isRemoteEndpointAbsent(error, 'session/search')) rethrow;
+      final stream = mux.open('session/searchStream', {
+        'request': {'query': query, 'archived': 'include'},
+      });
+      final matches = <Object?>[];
+      Map<String, Object?>? done;
+      try {
+        await for (final item in stream.items) {
+          final frame = asMapOrEmpty(item);
+          if (frame['type'] == 'done' && frame['hasMore'] is bool) {
+            done = frame;
+            break;
+          }
+          if (frame['type'] != 'matches' || frame['items'] is! List) {
+            throw const DshProtocolException('Invalid session search result');
+          }
+          matches.addAll(frame['items'] as List);
+        }
+      } finally {
+        await stream.cancel();
+      }
+      if (done == null) throw const DshProtocolException('Incomplete session search');
+      value = {'items': matches, 'hasMore': done['hasMore']};
+    }
     final items = asListOrEmpty(value['items'])
         .map((i) {
           final item = asMapOrEmpty(i);
@@ -692,28 +716,38 @@ class DshClient {
   // ---------------------------------------------------------------------------
   // History and live events
 
-  /// `session/page`: events strictly before [beforeSeq] (when given), or the
+  /// `session/events` (formerly `session/page`): events strictly before [beforeSeq] (when given), or the
   /// tail page ending exactly at [throughSeq]. [throughSeq] is the newest seq
-  /// you hold (the follow cursor); pass the oldest seq you hold as
+  /// you hold (the follow cursor). Omit it for a preview at the current tail.
+  /// Pass the oldest seq you hold as
   /// [beforeSeq] to load older history.
   Future<HistoryPage> history(
     String sessionId, {
-    required int throughSeq,
+    int? throughSeq,
     int? beforeSeq,
     int? maxMessages,
     TurnWindow? turnWindow,
   }) async {
-    final value = asMapOrEmpty(
-      await rpc.call('session/page', {
-        'request': {
-          'address': sessionAddressOf(sessionId),
-          'throughSeq': throughSeq,
-          'beforeSeq': ?beforeSeq,
-          'maxMessages': ?maxMessages,
-          if (turnWindow != null) 'turnWindow': turnWindow.toJson(),
-        },
-      }),
-    );
+    final args = {
+      'request': {
+        'address': sessionAddressOf(sessionId),
+        'throughSeq': ?throughSeq,
+        'beforeSeq': ?beforeSeq,
+        'maxMessages': ?maxMessages,
+        if (turnWindow != null) 'turnWindow': turnWindow.toJson(),
+      },
+    };
+    // Remote 0.6.13 advertises session/page and translates it on the Host.
+    final endpoint = carrier is DshHttpCarrier || !supportsEndpoint('session/page') ? 'session/events' : 'session/page';
+    Map<String, Object?> value;
+    try {
+      value = asMapOrEmpty(await rpc.call(endpoint, args));
+    } catch (error) {
+      if (endpoint == 'session/page' || !isRemoteEndpointAbsent(error, endpoint) || !supportsEndpoint('session/page')) {
+        rethrow;
+      }
+      value = asMapOrEmpty(await rpc.call('session/page', args));
+    }
     return HistoryPage(
       asListOrEmpty(
         value['records'],
@@ -1215,7 +1249,17 @@ class _SessionWatch {
     }
   }
 
-  Map<String, Object?> _followRequest() => {
+  bool _activateOnOpen() {
+    final version = client.carrier.hostVersion;
+    return options.activate && options.activateOnOpen &&
+        options.onActivationChecked == null && version != null &&
+        compareSemver(version, '0.2.2-alpha.2') >= 0 &&
+        client.sessionAddressOf(sessionId)['kind'] == 'session' &&
+        (options.activationAllowed?.call() ?? true);
+  }
+
+  Map<String, Object?> _followRequest(bool activate) => {
+    if (activate) 'activate': true,
     'address': client.sessionAddressOf(sessionId),
     if (options.assistantStream) 'assistantStream': true,
     if (options.maxMessages != null) 'maxMessages': options.maxMessages,
@@ -1302,7 +1346,9 @@ class _SessionWatch {
       if (_stopped) break;
       MuxStream? stream;
       try {
-        stream = client.mux.open('session/follow', {'request': _followRequest()});
+        final activating = _activateOnOpen();
+        if (_stopped || !epoch.isCurrent || !identical(client.mux.generation, _epochGeneration)) continue;
+        stream = client.mux.open('session/follow', {'request': _followRequest(activating)});
         _current = stream;
         var opened = false;
         await for (final item in stream.items) {
@@ -1312,7 +1358,7 @@ class _SessionWatch {
             if (first is! SessionSnapshotEvent) throw const _Resync('follow opened without snapshot');
             await _onSnapshot(first);
             opened = true;
-            if (options.activate) {
+            if (options.activate && !activating) {
               unawaited(
                 client.activateSessionForInteraction(
                   sessionId,

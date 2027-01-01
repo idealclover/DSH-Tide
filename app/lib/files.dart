@@ -26,17 +26,16 @@ String safeFileName(String? value) {
   return name;
 }
 
-String readableBytes(int size) {
-  if (size < 1024) return '$size B';
-  if (size < 1024 * 1024) return '${(size / 1024).toStringAsFixed(1)} KB';
-  if (size < 1024 * 1024 * 1024) {
-    return '${(size / 1048576).toStringAsFixed(1)} MB';
-  }
-  return '${(size / 1073741824).toStringAsFixed(2)} GB';
-}
+/// Decimal units agree with Android Downloads and the signed update size.
+String readableBytes(int size) => switch (size) {
+  < 1000 => '$size B',
+  < 1000000 => '${(size / 1000).toStringAsFixed(1)} KB',
+  < 1000000000 => '${(size / 1000000).toStringAsFixed(2)} MB',
+  _ => '${(size / 1000000000).toStringAsFixed(3)} GB',
+};
 
-/// Links are resolved only after a tap. Never treat an arbitrary URL as a
-/// host path, call an external service or use the phone's filesystem.
+/// Extract a computer path without opening it. Network links are handled
+/// separately, and a workspace path is never read from the phone.
 String? workspaceLink(String? href) {
   if (href == null || href.isEmpty || href.startsWith('//')) return null;
   final windows = RegExp(r'^[a-zA-Z]:[\\/]').hasMatch(href);
@@ -117,35 +116,38 @@ class SessionFile {
         'heic',
         'heif',
       }.contains(ext);
-  bool get text => const {
-    'txt',
-    'md',
-    'markdown',
-    'log',
-    'csv',
-    'xml',
-    'yaml',
-    'yml',
-    'js',
-    'ts',
-    'dart',
-    'kt',
-    'swift',
-    'css',
-    'html',
-    'json',
-    'py',
-    'rs',
-    'c',
-    'cpp',
-    'sh',
-    'toml',
-    'go',
-    'tsv',
-    'java',
-    'diff',
-    'patch',
-  }.contains(ext);
+  bool get diagram => ext == 'mmd' || ext == 'mermaid';
+  bool get text =>
+      diagram ||
+      const {
+        'txt',
+        'md',
+        'markdown',
+        'log',
+        'csv',
+        'xml',
+        'yaml',
+        'yml',
+        'js',
+        'ts',
+        'dart',
+        'kt',
+        'swift',
+        'css',
+        'html',
+        'json',
+        'py',
+        'rs',
+        'c',
+        'cpp',
+        'sh',
+        'toml',
+        'go',
+        'tsv',
+        'java',
+        'diff',
+        'patch',
+      }.contains(ext);
 }
 
 /// Recover only the exact, quoted relative names produced by the workspace
@@ -184,10 +186,21 @@ class PresentedFiles {
 
 /// Delivery events are outside the SDK message fold. Keep them visible after
 /// their answer even when all tool rows in that turn are collapsed.
+int? timelineSequence(Object item) => switch (item) {
+  r.ToolChatItem v => v.callSeq ?? v.seq,
+  r.UserChatItem v => v.seq,
+  r.AssistantChatItem v => v.seq,
+  r.NoticeChatItem v => v.seq,
+  PresentedFiles v => v.seq,
+  _ => null,
+};
+
 List<Object> withDeliveries(
   List<Object> items,
   Iterable<r.SessionLogEvent> events,
-) {
+) => mergeDeliveries(items, deliveriesFrom(events));
+
+List<PresentedFiles> deliveriesFrom(Iterable<r.SessionLogEvent> events) {
   final groups = <PresentedFiles>[];
   for (final event in events) {
     final files = <SessionFile>[];
@@ -217,14 +230,17 @@ List<Object> withDeliveries(
     }
     if (files.isNotEmpty) groups.add(PresentedFiles(event.seq, files));
   }
+  return groups;
+}
+
+List<Object> mergeDeliveries(List<Object> items, List<PresentedFiles> groups) {
   if (groups.isEmpty) return items;
   final output = <Object>[];
   var index = 0;
   for (final item in items) {
-    if (item is r.UserChatItem) {
-      while (index < groups.length && groups[index].seq < item.seq) {
-        output.add(groups[index++]);
-      }
+    final seq = timelineSequence(item);
+    while (index < groups.length && (seq == null || groups[index].seq < seq)) {
+      output.add(groups[index++]);
     }
     output.add(item);
   }
@@ -331,7 +347,11 @@ class FileTransfer {
     if (canceled) throw const Issue('已取消下载。');
   }
 
-  Future<int> stream(FileChunk write, FileProgress progress) async {
+  Future<int> stream(
+    FileChunk write,
+    FileProgress progress, {
+    r.DshFileStat? initialStat,
+  }) async {
     check();
     if (source.sample case final sample?) {
       await write(sample);
@@ -364,6 +384,7 @@ class FileTransfer {
     final count = await c.readFile(
       sessionId,
       source.path!,
+      initialStat: initialStat,
       onChunk: (data) async {
         check();
         await write(data);
@@ -380,26 +401,50 @@ class FileTransfer {
     return count;
   }
 
-  /// One private directory per open. Only hand a closed, complete file to
-  /// Android/iOS. Unfinished data is discarded on error and on cancellation.
-  Future<File> fetch(Directory root, FileProgress progress) async {
+  /// Keep incomplete files separate from reusable copies and public exports.
+  Future<File> fetch(
+    Directory root,
+    FileProgress progress, {
+    r.DshFileStat? initialStat,
+    Future<bool> Function(File destination)? restore,
+    void Function()? onDownload,
+  }) async {
     check();
     await root.create(recursive: true);
     final folder = await root.createTemp('read-');
     try {
       final file = File('${folder.path}/${source.name}');
+      if (restore != null) {
+        final restored = await restore(file);
+        check();
+        final size = initialStat?.bytes ?? source.size;
+        if (restored &&
+            await file.exists() &&
+            (size == null || await file.length() == size)) {
+          return file;
+        }
+      }
+      check();
+      onDownload?.call();
       final out = await file.open(mode: FileMode.write);
       late int count;
       try {
-        count = await stream((bytes) async {
-          check();
-          await out.writeFrom(bytes);
-        }, progress);
+        count = await stream(
+          (bytes) async {
+            check();
+            await out.writeFrom(bytes);
+          },
+          progress,
+          initialStat: initialStat,
+        );
       } finally {
         await out.close();
       }
       check();
-      if (count != await file.length()) throw const Issue('保存不完整，请重试。');
+      if (count != await file.length() ||
+          (initialStat?.bytes != null && initialStat!.bytes != count)) {
+        throw const Issue('保存不完整，请重试。');
+      }
       return file;
     } catch (_) {
       await discard(folder);

@@ -1,0 +1,1142 @@
+diff --git a/packages/dsh_remote/lib/src/account/remote_account.dart b/packages/dsh_remote/lib/src/account/remote_account.dart
+--- a/packages/dsh_remote/lib/src/account/remote_account.dart
++++ b/packages/dsh_remote/lib/src/account/remote_account.dart
+@@ -19,6 +19,7 @@
+ import '../pairing/device_pairing.dart';
+ import '../server/server_api.dart';
+ import '../state.dart';
++import '../transport/direct_upgrade.dart';
+ import '../transport/peer_connection.dart';
+ import '../transport/relay_transport.dart';
+ import '../transport/transport.dart';
+@@ -382,6 +383,7 @@
+     this.controlTracer,
+     this.peerConnector,
+     this.preferredTransports,
++    this.allowLanRetry,
+     this.onDirectFallback,
+     this.compactHistory = false,
+     this.directTimeout = const Duration(seconds: 8),
+@@ -417,6 +419,9 @@
+   /// Optional native network hint. Actual selection still requires a working
+   /// ICE pair. Exceptions or a stalled hint retain automatic defaults.
+   Future<List<RemoteTransportMode>> Function()? preferredTransports;
++
++  /// Permit one short foreground-only reconnect to a recently verified LAN.
++  bool Function()? allowLanRetry;
+ 
+   /// Payload-free fallback code ([RemoteNetworkFallbackReason.name]), never
+   /// raw native exception text, SDP or candidate addresses.
+@@ -456,8 +461,29 @@
+   final Map<String, Future<void>> _retiring = {};
+   bool _closed = false;
+   final Map<String, DateTime> _directCooldown = {};
++  final Map<String, DateTime> _retryLanUntil = {};
++  final Map<String, DateTime> _lastLanRetry = {};
+   final Map<String, DateTime> _turnCooldown = {};
+   final Map<String, String> _networkHints = {};
++  int _networkEpoch = 0;
++
++  /// A platform network change is stronger than a preferred transport hint:
++  /// two different Wi-Fi networks can have exactly the same preferences.
++  void networkChanged() {
++    if (_closed) return;
++    _networkEpoch++;
++    _directCooldown.clear();
++    _turnCooldown.clear();
++    _retryLanUntil.clear();
++    _lastLanRetry.clear();
++    _networkHints.clear();
++    for (final connection in _connections.values) {
++      connection.carrier.pathMemory = PathMemory(
++        handover: connection.carrier.capabilities.contains(DirectUpgrade.capability),
++      );
++      connection.carrier.retryPending(networkChanged: true);
++    }
++  }
+   final StreamController<RemoteConnectionState> _connectionStates = StreamController.broadcast();
+ 
+   String get _identityKey => 'dsh_remote.v1.$_scope.identity';
+@@ -1259,7 +1285,9 @@
+     late final RemoteTunnelCarrier carrier;
+     carrier = RemoteTunnelCarrier(
+       hostId: host.id,
+-      open: (last) => _openHostSession(host, last, confirmNewHost, historyMode, () => carrier.isClosed, carrier.states),
++      open: (last, dial) => _openHostSession(
++        host, last, confirmNewHost, historyMode, () => carrier.isClosed || dial.cancelled, dial,
++      ),
+       healthInterval: healthInterval,
+       healthTimeout: healthTimeout,
+       tracer: tracer,
+@@ -1311,7 +1339,7 @@
+     HostTrustPrompt? confirm,
+     _HistoryMode historyMode,
+     bool Function() isCancelled,
+-    Stream<RemoteConnectionState> ownerStates,
++    RemoteOpenAttempt dial,
+   ) async {
+     final identity = _identity;
+     final credentials = _credentials;
+@@ -1323,7 +1351,7 @@
+     final route = _GatewayRoute(this, credentials, host.id);
+     bool cancelled() => isCancelled() || _identity != identity || _credentials?.account != credentials.account;
+     try {
+-      return await _openHostSessionOnce(host, previous, confirm, historyMode, cancelled, ownerStates, identity, route);
++      return await _openHostSessionOnce(host, previous, confirm, historyMode, cancelled, dial, identity, route);
+     } on Object catch (error) {
+       final exception = _asConnectException(error);
+       // A dead cached gateway may never send a migration hint. Let the mux
+@@ -1339,7 +1367,7 @@
+     HostTrustPrompt? confirm,
+     _HistoryMode historyMode,
+     bool Function() isCancelled,
+-    Stream<RemoteConnectionState> ownerStates,
++    RemoteOpenAttempt dial,
+     _Identity identity,
+     _GatewayRoute route,
+   ) async {
+@@ -1363,7 +1391,17 @@
+     if (peer.online == false) {
+       throw const RemoteConnectException(RemoteFailure('HOST_OFFLINE', 'The Host is offline.', retryable: true));
+     }
+-    final hostKey = await _checkPin(host, peer, confirm);
++    if (isCancelled()) {
++      throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
++    }
++    final String hostKey;
++    dial.waitingForTrust = true;
++    try {
++      hostKey = await _checkPin(host, peer, confirm);
++    } finally {
++      dial.waitingForTrust = false;
++    }
++    final networkEpoch = _networkEpoch;
+     // Exclude a first-use trust prompt's human response time.
+     final setup = Stopwatch()..start();
+ 
+@@ -1376,11 +1414,11 @@
+         });
+     _TransportSelection selection;
+     try {
+-      selection = await _connectTransport(token, route, isCancelled);
++      selection = await _connectTransport(token, route, isCancelled, dial);
+     } on RemoteTransportException catch (error) {
+-      if (error.code != 'AUTH_INVALID' && error.code != 'TOKEN_EXPIRED') rethrow;
++      if (isCancelled() || (error.code != 'AUTH_INVALID' && error.code != 'TOKEN_EXPIRED')) rethrow;
+       token = await accessToken(forceRefresh: true);
+-      selection = await _connectTransport(token, route, isCancelled);
++      selection = await _connectTransport(token, route, isCancelled, dial);
+     }
+     final transport = selection.transport;
+     if (isCancelled()) {
+@@ -1402,15 +1440,27 @@
+       throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+     }
+     final rpc = RemoteRpcClient(channel);
++    RemoteTransportMode? upgradedMode;
++    Duration? upgradedRtt;
++    RemotePeerNetworkInfo? upgradedNetwork;
+     // A failed live carrier needs a fresh Noise session on a different path.
+     // Cooldowns are short, account-local hints; no candidate or token is kept.
+     unawaited(
+       rpc.done.then((reason) {
+-        if (!reason.retryable || isCancelled() || !route.isCurrent || route.migrated) return;
++        if (!reason.retryable || networkEpoch != _networkEpoch ||
++            isCancelled() || !route.isCurrent || route.migrated) return;
+         final until = DateTime.now().add(const Duration(seconds: 45));
+-        switch (transport is WebRtcTransport ? transport.actualMode ?? transport.mode : transport.mode) {
+-          case RemoteTransportMode.lan || RemoteTransportMode.p2p:
++        switch (upgradedMode ?? (transport is WebRtcTransport ? transport.actualMode ?? transport.mode : transport.mode)) {
++          case RemoteTransportMode.lan:
+             _directCooldown[host.id] = until;
++            _retryLanUntil[host.id] = until;
++          case RemoteTransportMode.p2p:
++            if (upgradedMode == RemoteTransportMode.p2p ||
++                (transport is WebRtcTransport && transport.actualMode == RemoteTransportMode.p2p)) {
++              _connections[host.id]?.carrier.pathMemory.quickRecovery();
++            }
++            _directCooldown[host.id] = until;
++            _retryLanUntil.remove(host.id);
+           case RemoteTransportMode.turn:
+             _directCooldown[host.id] = until;
+             _turnCooldown[host.id] = until;
+@@ -1420,22 +1470,21 @@
+       }),
+     );
+ 
+-    // Until the carrier installs this session, its close must retire Noise/lease
+-    // even while a capability RPC is pending. The finally releases this handoff.
+-    final ownerSub = ownerStates.listen((state) {
+-      if (state.phase == RemoteConnectionPhase.closed) unawaited(rpc.close());
+-    }, onDone: () => unawaited(rpc.close()));
++    // Retiring an in-flight capability probe closes only its own session.
++    dial.onCancel(() => unawaited(rpc.close()));
+     // 4. Capability probe: the first RPC must be harness.transport.describe.
+     var probingCapabilities = true;
+     try {
+       // Recovery may keep this Noise session only after the RPC receiver exists.
+       if (transport is LeaseAwareTransport) transport.markSecureReady();
++      final probe = Stopwatch()..start();
+       final description = asMap(
+         await rpc.call('harness.transport.describe', const <String, Object?>{}, timeout: const Duration(seconds: 10)),
+       );
+       if (isCancelled()) {
+         throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+       }
++      probe.stop();
+       probingCapabilities = false;
+       final raw = description?['capabilities'];
+       if (raw is! List ||
+@@ -1503,11 +1552,11 @@
+       if (!rpc.isClosed) route.remember();
+       RemoteNetworkDiagnostics snapshot() => RemoteNetworkDiagnostics(
+         gatewayLane: route.gateway == serverUrl ? RemoteGatewayLane.primary : RemoteGatewayLane.other,
+-        transportMode: transport is WebRtcTransport ? transport.actualMode : transport.mode,
++        transportMode: upgradedMode ?? (transport is WebRtcTransport ? transport.actualMode : transport.mode),
+         connectionDuration: setup.elapsed,
+-        roundTripTime: transport is WebRtcTransport ? transport.roundTripTime : null,
+-        peerNetwork: transport is WebRtcTransport ? transport.peerNetwork : null,
+-        fallbackReason:
++        roundTripTime: upgradedMode != null ? upgradedRtt : (transport is WebRtcTransport ? transport.roundTripTime : null),
++        peerNetwork: upgradedMode != null ? upgradedNetwork : (transport is WebRtcTransport ? transport.peerNetwork : null),
++        fallbackReason: upgradedMode != null ? null :
+             selection.fallbackReason ??
+             (transport is WebRtcTransport && transport.actualMode == null
+                 ? RemoteNetworkFallbackReason.pathUnverified
+@@ -1517,8 +1566,26 @@
+       final describe = description!;
+       final hasDsh = v3 && !capabilities.contains('dshgo.agents-only.v1') && describe['hasDsh'] != false;
+       final gatewayId = asString(describe['gatewayId']);
++      final connector = peerConnector;
++      final upgrade = connector != null && capabilities.contains(DirectUpgrade.capability) && channel.canUpgrade
++          ? DirectUpgrade(
++              rpc: rpc,
++              connector: connector,
++              current: () => !isCancelled() && !rpc.isClosed && route.isCurrent && !route.migrated && peerConnector != null,
++              getIce: () => _withToken((t) => api.turnCredentials(t, channel.info.connectionId, gateway: route.gateway)),
++              promoted: (mode, rtt, network) {
++                upgradedMode = mode;
++                upgradedRtt = rtt;
++                upgradedNetwork = network;
++                _directCooldown.remove(host.id);
++                _turnCooldown.remove(host.id);
++              },
++            )
++          : null;
+       return RemoteHostSession(
+         rpc: rpc,
++        directUpgrade: upgrade,
++        openingResponse: networkEpoch == _networkEpoch ? probe.elapsed : null,
+         // api.device was fetched and pin-checked for this exact opening.
+         // Do not fall back to host.harnessVersion (a stale listing).
+         harnessVersion: peer.harnessVersion ?? asString(describe['harnessVersion']),
+@@ -1529,7 +1596,7 @@
+         transport: transport.mode.name,
+         networkDiagnostics: snapshot(),
+         inspectNetwork: () async {
+-          if (transport is WebRtcTransport) await transport.inspectNetwork();
++          if (upgradedMode == null && transport is WebRtcTransport) await transport.inspectNetwork();
+           return snapshot();
+         },
+       );
+@@ -1552,8 +1619,6 @@
+     } on Object {
+       await rpc.close();
+       rethrow;
+-    } finally {
+-      await ownerSub.cancel();
+     }
+   }
+ 
+@@ -1561,12 +1626,14 @@
+   /// tunnel). An unopened RTC failure can select Relay on that same tunnel.
+   /// Noise starts only after selection. Recent failures skip the bad path
+   /// for 45 seconds; a changed native network hint clears that cooldown.
+-  Future<_TransportSelection> _connectTransport(String token, _GatewayRoute route, bool Function() isCancelled) async {
++  Future<_TransportSelection> _connectTransport(
++    String token, _GatewayRoute route, bool Function() isCancelled, RemoteOpenAttempt dial,
++  ) async {
+     final hostId = route.hostId;
+     final connector = peerConnector;
+     if (connector == null) {
+       return _TransportSelection(
+-        await _connectRelay(token, route, isCancelled: isCancelled),
++        await _connectRelay(token, route, dial, isCancelled: isCancelled),
+         RemoteNetworkFallbackReason.webrtcUnavailable,
+       );
+     }
+@@ -1576,6 +1643,9 @@
+       if (hint != null) preferred = (await hint().timeout(const Duration(milliseconds: 500))).toSet().toList();
+     } on Object {
+       // Native connectivity can be unavailable during startup.
++    }
++    if (isCancelled()) {
++      throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+     }
+     preferred = [...preferred.where((p) => p != RemoteTransportMode.relay), RemoteTransportMode.relay];
+     final hintKey = preferred.map((p) => p.name).join(',');
+@@ -1586,7 +1656,13 @@
+       _turnCooldown.remove(hostId);
+     }
+     final now = DateTime.now();
+-    final skipDirect = _directCooldown[hostId]?.isAfter(now) ?? false;
++    final cooling = _directCooldown[hostId]?.isAfter(now) ?? false;
++    final retryLan = cooling &&
++        (_retryLanUntil.remove(hostId)?.isAfter(now) ?? false) &&
++        allowLanRetry?.call() == true &&
++        (_lastLanRetry[hostId] == null || now.difference(_lastLanRetry[hostId]!) >= const Duration(seconds: 30));
++    if (retryLan) _lastLanRetry[hostId] = now;
++    final skipDirect = cooling && !retryLan;
+     final skipTurn = _turnCooldown[hostId]?.isAfter(now) ?? false;
+     RemoteNetworkFallbackReason? reason = skipDirect ? RemoteNetworkFallbackReason.directRecentlyFailed : null;
+     var wantDirect = !skipDirect && preferred.any((p) => p == RemoteTransportMode.lan || p == RemoteTransportMode.p2p);
+@@ -1595,10 +1671,20 @@
+     // lookup must not suppress that separately authorized attempt.
+     Future<List<RemoteIceServer>> fetchIce(String id) => api.turnCredentials(token, id, gateway: route.gateway);
+ 
+-    if (!wantDirect && !wantTurn) {
+-      return _TransportSelection(await _connectRelay(token, route, isCancelled: isCancelled), reason);
+-    }
+-    var control = await _connectRelay(token, route, direct: true, preferred: preferred, isCancelled: isCancelled);
++    // Cooldown suppresses blocking ICE on the reconnect path, not the
++    // capabilities needed for a subsequent in-band attempt on that session.
++    Future<RelayTransport> relayNow() async {
++      final relay = await _connectRelay(token, route, dial, direct: true, preferred: preferred, isCancelled: isCancelled);
++      try {
++        if (relay.directTransports.isNotEmpty) await relay.selectRelay();
++        return relay;
++      } on Object {
++        await relay.close();
++        rethrow;
++      }
++    }
++    if (!wantDirect && !wantTurn) return _TransportSelection(await relayNow(), reason);
++    var control = await _connectRelay(token, route, dial, direct: true, preferred: preferred, isCancelled: isCancelled);
+     if (control.directTransports.isEmpty) {
+       return _TransportSelection(control, RemoteNetworkFallbackReason.webrtcUnavailable);
+     }
+@@ -1608,17 +1694,27 @@
+       var directFailed = false;
+       var dataChannelOpened = false;
+       if (wantDirect) {
++        final memory = _connections[hostId]?.carrier.pathMemory;
++        // A bounded first try only when the old Host supported in-band
++        // promotion and this new tunnel really has a Relay fallback.
++        final shortTrial = control.canUseRelay && memory?.takeHandover() == true;
+         try {
+           final rtc = await WebRtcTransport.negotiate(
+             control: control,
+             connector: connector,
+             iceServers: fetchIce,
+             timeout: directTimeout,
+-            iceServersTimeout: iceServersTimeout,
++            iceServersTimeout: retryLan ? const Duration(milliseconds: 600) : iceServersTimeout,
++            fastLan: retryLan,
++            handoverLimit: shortTrial ? const Duration(milliseconds: 650) : null,
+           );
++          _directCooldown.remove(hostId);
++          _retryLanUntil.remove(hostId);
+           return _TransportSelection(rtc, reason);
+         } on WebRtcUnavailable catch (error) {
++          if (isCancelled()) rethrow;
+           directFailed = true;
++          if (shortTrial && error.timedOut) memory?.quickRecovery();
+           dataChannelOpened = error.dataChannelOpened;
+           reason = error.timedOut
+               ? RemoteNetworkFallbackReason.directTimeout
+@@ -1636,8 +1732,9 @@
+           control = await _connectRelay(
+             token,
+             route,
++            dial,
+             direct: true,
+-            preferred: const [RemoteTransportMode.turn, RemoteTransportMode.relay],
++            preferred: preferred,
+             isCancelled: isCancelled,
+           );
+           if (control.directTransports.isEmpty) return _TransportSelection(control, reason);
+@@ -1653,6 +1750,7 @@
+           );
+           return _TransportSelection(rtc, reason);
+         } on WebRtcUnavailable catch (error) {
++          if (isCancelled()) rethrow;
+           dataChannelOpened = error.dataChannelOpened;
+           if (error.turnUnavailable) {
+             reason ??= RemoteNetworkFallbackReason.turnUnavailable;
+@@ -1672,7 +1770,7 @@
+       if (dataChannelOpened && control.canUseRelay) {
+         // The Host already selected RTC and drops this tunnel when its peer closes.
+         await control.close();
+-        control = await _connectRelay(token, route, isCancelled: isCancelled);
++        control = await relayNow();
+       } else {
+         await control.selectRelay();
+       }
+@@ -1693,7 +1791,8 @@
+ 
+   Future<RelayTransport> _connectRelay(
+     String token,
+-    _GatewayRoute route, {
++    _GatewayRoute route,
++    RemoteOpenAttempt dial, {
+     required bool Function() isCancelled,
+     bool direct = false,
+     List<RemoteTransportMode>? preferred,
+@@ -1714,6 +1813,7 @@
+     clientVersion: clientVersion,
+     connector: _socketConnector,
+     isCancelled: isCancelled,
++    onOpening: dial.onCancel,
+     tracer: controlTracer,
+     offerDirect: direct,
+     preferredTransports: preferred,
+diff --git a/packages/dsh_remote/lib/src/carrier/tunnel_carrier.dart b/packages/dsh_remote/lib/src/carrier/tunnel_carrier.dart
+--- a/packages/dsh_remote/lib/src/carrier/tunnel_carrier.dart
++++ b/packages/dsh_remote/lib/src/carrier/tunnel_carrier.dart
+@@ -15,8 +15,10 @@
+ import 'package:dsh_client/dsh_client.dart';
+ 
+ import '../channel/rpc_client.dart';
++import '../channel/secure_channel.dart' show DirectHandoff;
+ import '../state.dart';
+ import '../transport/transport.dart';
++import '../transport/direct_upgrade.dart';
+ import '../util/bytes.dart';
+ 
+ part 'remote_endpoints.dart';
+@@ -58,10 +60,12 @@
+     this.harnessVersion,
+     this.hasDsh = true,
+     this.gatewayId,
+-    this.transport = 'relay',
+-    this.networkDiagnostics,
++    String transport = 'relay',
++    RemoteNetworkDiagnostics? networkDiagnostics,
+     this.inspectNetwork,
+-  });
++    DirectUpgrade? directUpgrade,
++    this.openingResponse,
++  }) : _transport = transport, _networkDiagnostics = networkDiagnostics, _directUpgrade = directUpgrade;
+ 
+   final RemoteRpcClient rpc;
+ 
+@@ -79,11 +83,15 @@
+ 
+   /// Agent-host gateway identity reported by `harness.transport.describe`, if any.
+   final String? gatewayId;
+-  final String transport;
++  String _transport;
++  String get transport => _transport;
++  final DirectUpgrade? _directUpgrade;
++  final Duration? openingResponse;
+ 
+   /// Initial payload-free snapshot; [inspectNetwork] refreshes native stats
+   /// on demand without sending a health probe or starting a polling timer.
+-  final RemoteNetworkDiagnostics? networkDiagnostics;
++  RemoteNetworkDiagnostics? _networkDiagnostics;
++  RemoteNetworkDiagnostics? get networkDiagnostics => _networkDiagnostics;
+   final Future<RemoteNetworkDiagnostics> Function()? inspectNetwork;
+ 
+   // Generic transfer support is not evidence of file receipt support.
+@@ -100,7 +108,34 @@
+ /// Opens a [RemoteHostSession]; throws [RemoteConnectException].
+ /// [previous] is the failure of the last attempt (e.g. `TOKEN_EXPIRED`
+ /// asks the opener to refresh the access token first).
+-typedef RemoteSessionOpener = Future<RemoteHostSession> Function(RemoteFailure? previous);
++typedef RemoteSessionOpener = Future<RemoteHostSession> Function(RemoteFailure? previous, RemoteOpenAttempt attempt);
++
++/// One not-yet-installed session. The REST / native calls need not be
++/// cancellable: stop waiting for them, close the provisional socket now and
++/// make late completions inert. Never abandon a user trust decision.
++final class RemoteOpenAttempt {
++  RemoteOpenAttempt._();
++  final _retired = Completer<void>();
++  bool get cancelled => _retired.isCompleted;
++  bool waitingForTrust = false;
++  void Function()? _cleanup;
++
++  void onCancel(void Function() cleanup) {
++    if (cancelled) {
++      cleanup();
++    } else {
++      _cleanup = cleanup;
++    }
++  }
++
++  void _cancel() {
++    if (cancelled) return;
++    _retired.complete();
++    final cleanup = _cleanup;
++    _cleanup = null;
++    cleanup?.call();
++  }
++}
+ 
+ /// [DshCarrier] over ds-harness-remote. Unary calls become
+ /// `harness.remote.call`; each [DshMux] link is one secure connection whose
+@@ -132,6 +167,14 @@
+        _tracer = tracer;
+ 
+   final String hostId;
++  PathMemory pathMemory = PathMemory();
++
++  /// Uses only the existing describe calls, including the initial handshake.
++  /// This is application round-trip time, not an ICE estimate or a new ping.
++  final _probeUpdates = StreamController<void>.broadcast();
++  Stream<void> get probeUpdates => _probeUpdates.stream;
++  Duration? get lastResponse => _session == null ? null : pathMemory._response;
++
+   final RemoteSessionOpener _open;
+ 
+   /// Ordinary unary deadline. Speech recognition has its own budget.
+@@ -148,7 +191,9 @@
+   final DshTracer? _tracer;
+ 
+   RemoteHostSession? _session;
+-  Future<RemoteHostSession>? _opening;
++  Future<RemoteHostSession?>? _opening;
++  RemoteOpenAttempt? _dial;
++  final _dialAge = Stopwatch();
+   Timer? _health;
+   Future<bool>? _probing;
+   bool _closed = false;
+@@ -193,6 +238,26 @@
+   /// The live connection, if any.
+   @override
+   RemoteHostSession? get session => _session;
++
++  String? get directAttemptPhase => _session?._directUpgrade?.phase;
++  bool get canTryDirect => !_closed && _session?._directUpgrade?.supported == true;
++
++  /// Only cancels ICE before the irreversible drain. Never drops a live path.
++  void cancelDirectAttempt() => _session?._directUpgrade?.cancel();
++
++  Future<bool> tryDirect() async {
++    final live = _session;
++    final memory = pathMemory;
++    final upgrade = live?._directUpgrade;
++    if (_closed || live == null || upgrade == null || !await upgrade.tryDirect()) return false;
++    final diagnostics = await live.inspectNetwork?.call();
++    if (_closed || _session != live || live.isClosed) return false;
++    live._transport = live.rpc.channel.mode.name;
++    memory.verified();
++    live._networkDiagnostics = diagnostics;
++    if (_mux case final mux?) _deriveState(mux);
++    return true;
++  }
+ 
+   /// False when the live Host session declared agents-only (no local DSH).
+   bool get hasDsh => _session?.hasDsh ?? true;
+@@ -259,14 +324,16 @@
+       failure = _lastFailure ?? _failureFromError(mux.lastError);
+     }
+     final previous = _state;
+-    if (previous != null && previous.phase == phase && previous.failure?.code == failure?.code) {
++    final transport = phase == RemoteConnectionPhase.connected ? (_session?.transport ?? 'relay') : null;
++    if (previous != null && previous.phase == phase && previous.failure?.code == failure?.code &&
++        previous.transport == transport) {
+       return;
+     }
+     final next = RemoteConnectionState(
+       phase,
+       hostId: hostId,
+       failure: failure,
+-      transport: phase == RemoteConnectionPhase.connected ? (_session?.transport ?? 'relay') : null,
++      transport: transport,
+       at: DateTime.now(),
+     );
+     _state = next;
+@@ -284,14 +351,55 @@
+   // ---------------------------------------------------------------------------
+   // Session management
+ 
+-  Future<RemoteHostSession> _ensureSession() {
+-    if (_closed) return Future.error(const DshClosedException('remote carrier closed'));
+-    final current = _session;
+-    if (current != null && !current.isClosed) return Future.value(current);
+-    return _opening ??= _openSession().whenComplete(() => _opening = null);
+-  }
+-
+-  Future<RemoteHostSession> _openSession() async {
++  /// A foreground notification alone is not a reason to abandon a dial.
++  /// On explicit retry preserve the first two seconds of a fresh attempt.
++  void retryPending({bool networkChanged = false}) {
++    final mux = _mux;
++    if (_closed || mux == null ||
++        (mux.state != DshConnectionState.reconnecting && mux.state != DshConnectionState.connecting)) return;
++    final dial = _dial;
++    if (dial?.waitingForTrust == true) return;
++    if (networkChanged || _dialAge.elapsed >= const Duration(seconds: 2)) {
++      if (dial != null && _session == null) {
++        dial._cancel();
++        return;
++      }
++      // A socket installed but still waiting for $events.ready.
++      if (_session != null && mux.generation == null) {
++        mux.reconnect();
++        return;
++      }
++    }
++    mux.retryWaitingConnection();
++  }
++
++  Future<RemoteHostSession> _ensureSession({bool forLink = false}) async {
++    while (!_closed) {
++      final current = _session;
++      if (current != null && !current.isClosed) return current;
++      final next = await (_opening ??= _beginOpening());
++      if (next != null) return next;
++      // Only the mux can replace a superseded attempt. Never carry an
++      // application request from the old network into the new session.
++      if (!forLink) throw const DshTransportException('Connection attempt superseded.');
++    }
++    throw const DshClosedException('remote carrier closed');
++  }
++
++  Future<RemoteHostSession?> _beginOpening() {
++    final dial = _dial = RemoteOpenAttempt._();
++    _dialAge..reset()..start();
++    return Future.any<RemoteHostSession?>([
++      _openSession(dial),
++      dial._retired.future.then<RemoteHostSession?>((_) => null),
++    ]).whenComplete(() {
++      dial._cleanup = null;
++      _dial = null;
++      _opening = null;
++    });
++  }
++
++  Future<RemoteHostSession?> _openSession(RemoteOpenAttempt dial) async {
+     // A terminal failure (identity mismatch, replaced by another client,
+     // signed out, ...) sticks until [reconnect]: never fight over the
+     // connection or retry into a refused identity.
+@@ -299,17 +407,22 @@
+     if (sticky != null && !sticky.retryable) throw _toDshException(sticky);
+     final RemoteHostSession session;
+     try {
+-      session = await _open(_lastFailure);
++      session = await _open(_lastFailure, dial);
+     } on RemoteConnectException catch (error) {
++      if (dial.cancelled || _closed) return null;
+       _recordFailure(error.failure);
+       throw _toDshException(error.failure);
+     }
+-    if (_closed) {
++    if (_closed || dial.cancelled) {
+       unawaited(session.close());
+-      throw const DshClosedException('remote carrier closed');
++      return null;
+     }
+     _session = session;
++    final initial = session.networkDiagnostics?.transportMode;
++    if (initial == RemoteTransportMode.lan || initial == RemoteTransportMode.p2p) pathMemory.verified();
++    _probing = null;
+     _lastFailure = null;
++    pathMemory._response = session.openingResponse;
+     _lastCapabilities = session.capabilities;
+     unawaited(
+       session.rpc.done.then((reason) {
+@@ -344,15 +457,36 @@
+     final session = _session;
+     if (session == null) return Future.value(true);
+     session.rpc.channel.checkControlHealth();
+-    return _probing ??= _check(session, timeout ?? healthTimeout).whenComplete(() => _probing = null);
+-  }
+-
+-  Future<bool> _check(RemoteHostSession session, Duration timeout) async {
++    if (session.rpc.channel.awaitingDrain) return Future.value(true);
++    return _probing ??= _check(session, timeout ?? healthTimeout).whenComplete(() {
++      if (identical(_session, session)) _probing = null;
++    });
++  }
++
++  Future<bool> _check(RemoteHostSession session, Duration timeout, {bool confirm = true}) async {
++    final elapsed = Stopwatch()..start();
++    final original = session.transport;
++    final memory = pathMemory;
+     try {
+       await session.rpc.call('harness.transport.describe', const <String, Object?>{}, timeout: timeout);
++      if (!_closed && identical(_session, session) && !session.isClosed && original == session.transport &&
++          identical(pathMemory, memory) && !session.rpc.channel.awaitingDrain) {
++        memory._response = elapsed.elapsed;
++        _probeUpdates.add(null);
++      }
+     } on RemoteRpcException catch (error) {
+       if (!error.isLocal || _session != session) return true; // a Host answer is a healthy channel
+       if (error.code == 'RATE_LIMITED') return true; // No RPC slot was available to send the probe.
++      // A reply can sit behind a snapshot or handoff. Other authenticated
++      // traffic during the same interval proves this session is still alive.
++      if (error.code == 'RPC_TIMEOUT' && !session.isClosed) {
++        if (session.rpc.channel.awaitingDrain || session.transport != original) return true;
++        if (confirm) {
++          const grace = Duration(seconds: 1);
++          return _check(session, timeout < grace ? timeout : grace, confirm: false);
++        }
++        if (session.rpc.sinceInbound < elapsed.elapsed) return true;
++      }
+       _recordFailure(RemoteFailure('CONNECTION_FAILED', 'Health check failed: ${error.message}', retryable: true));
+       await session.close();
+       return false;
+@@ -765,7 +899,7 @@
+ 
+   @override
+   Future<DshMuxLink> openLink(MuxOptions options) async {
+-    final session = await _ensureSession();
++    final session = await _ensureSession(forLink: true);
+     return _TunnelLink(this, session);
+   }
+ 
+@@ -773,6 +907,7 @@
+   Future<void> close() async {
+     if (_closed) return;
+     _closed = true;
++    _dial?._cancel();
+     _health?.cancel();
+     final session = _session;
+     _session = null;
+@@ -789,6 +924,7 @@
+     // Waiting for their done notification would hold up logout and Host changes.
+     unawaited(_failures.close());
+     unawaited(_sessions.close());
++    unawaited(_probeUpdates.close());
+     unawaited(_states.close());
+   }
+ }
+@@ -1131,3 +1267,64 @@
+ 
+ Future<T> _decodeLargeTransfer<T>(Uint8List bytes, T Function(String) decode) =>
+     Isolate.run(() => decode(utf8.decode(bytes)), debugName: 'dsh-transfer-json');
++
++/// Per host/carrier and current default network only, in RAM. Neither an
++/// address nor the network name is consulted. Reset the object on handover.
++class PathMemory {
++  PathMemory({bool handover = false}) : _handover = handover;
++  final Stopwatch _clock = Stopwatch()..start();
++  bool _handover;
++  Duration? _fastUntil, _lastFast, _retryAt, _lastWake, _response;
++  int _misses = 0;
++
++  bool takeHandover() {
++    final active = _handover && _clock.elapsed < const Duration(seconds: 15);
++    _handover = false;
++    return active;
++  }
++
++  void verified() {
++    _response = null;
++    _fastUntil = null;
++    _retryAt = null;
++    _misses = 0;
++  }
++
++  void quickRecovery() {
++    final now = _clock.elapsed;
++    if (_lastFast == null || now - _lastFast! >= const Duration(seconds: 30)) {
++      _fastUntil = now + const Duration(seconds: 45);
++    }
++  }
++
++  Duration automaticDelay(Duration ordinary, {required bool resumed}) {
++    final now = _clock.elapsed;
++    final due = _retryAt;
++    if (due != null && due > now) {
++      final remaining = due - now;
++      // No network callback does not prove ICE is still blocked. Give a
++      // deliberate return one chance. Brief app switches never consume it.
++      const dwell = Duration(milliseconds: 1200);
++      if (resumed && _misses >= 2 && remaining > dwell &&
++          (_lastWake == null || now - _lastWake! >= const Duration(seconds: 30))) {
++        return dwell;
++      }
++      return remaining > ordinary ? remaining : ordinary;
++    }
++    const quick = Duration(milliseconds: 120);
++    if (_fastUntil != null && now < _fastUntil! && quick < ordinary) return quick;
++    return ordinary;
++  }
++
++  void beginning({required bool resumed}) {
++    if (resumed && _retryAt != null && _clock.elapsed < _retryAt!) _lastWake = _clock.elapsed;
++    if (_fastUntil != null && _clock.elapsed < _fastUntil!) _lastFast = _clock.elapsed;
++    _fastUntil = null;
++  }
++
++  void missed() {
++    const delays = [3, 20, 60, 120, 300];
++    _retryAt = _clock.elapsed + Duration(seconds: delays[_misses]);
++    if (_misses < delays.length - 1) _misses++;
++  }
++}
+diff --git a/packages/dsh_remote/lib/src/channel/rpc_client.dart b/packages/dsh_remote/lib/src/channel/rpc_client.dart
+--- a/packages/dsh_remote/lib/src/channel/rpc_client.dart
++++ b/packages/dsh_remote/lib/src/channel/rpc_client.dart
+@@ -76,6 +76,8 @@
+   bool get isClosed => _done.isCompleted;
+ 
+   SecureChannel get channel => _channel;
++
++  bool get canStartRequest => !isClosed && _pending.length < maxPendingRpc;
+ 
+   /// Time since the Host last sent anything (a reply, event or stream frame).
+   Duration get sinceInbound => _sinceInbound.elapsed;
+diff --git a/packages/dsh_remote/lib/src/channel/secure_channel.dart b/packages/dsh_remote/lib/src/channel/secure_channel.dart
+--- a/packages/dsh_remote/lib/src/channel/secure_channel.dart
++++ b/packages/dsh_remote/lib/src/channel/secure_channel.dart
+@@ -5,6 +5,7 @@
+ library;
+ 
+ import 'dart:async';
++import 'dart:collection';
+ import 'dart:typed_data';
+ 
+ import '../crypto/noise_ik.dart';
+@@ -12,6 +13,8 @@
+ import '../protocol/messages.dart';
+ import '../transport/transport.dart';
+ import '../transport/webrtc_transport.dart';
++
++part 'direct_handoff.dart';
+ 
+ /// Why a secure channel ended.
+ class SecureChannelClosed {
+@@ -44,9 +47,9 @@
+ ///   Host's static key must equal the pinned [hostIdentityKey].
+ /// * Sending: Remote message bytes (4 MiB, negotiated 16 MiB) → DSHF fragments (> 48 KiB)
+ ///   → one Noise message each, sent strictly in nonce order.
+-/// * Receiving: the Relay `counter` must equal the next Noise receive nonce;
+-///   any duplicate, gap, reorder, forgery or framing error closes the
+-///   channel (fail closed). There is no rekey (upstream roadmap).
++/// * Each frame must match the next receive counter. During an in-band
++///   upgrade a bounded queue can hold the new leg until its predecessor
++///   drains. Duplicates, unresolved gaps and invalid frames fail closed.
+ class SecureChannel {
+   SecureChannel._(this._transport, this._noise);
+ 
+@@ -98,10 +101,12 @@
+   bool _closed = false;
+   Future<void> _sendTail = Future.value();
+ 
+-  RemoteTransportMode get mode => _transport.mode;
++  _Handoff? _handoff;
++  RemoteTransportMode get mode => _handoff?.path.mode ?? _transport.mode;
+ 
+   /// A selected P2P label alone is not proof of a direct ICE path.
+   RemoteTransportMode? get verifiedMode {
++    if (_handoff != null) return _handoff!.path.mode;
+     final transport = _transport;
+     return transport is WebRtcTransport ? transport.actualMode : transport.mode;
+   }
+@@ -129,7 +134,7 @@
+     final done = _handshakeDone = Completer<void>();
+     // listen may synchronously replay closure before the awaited send starts.
+     done.future.ignore();
+-    _transport.listen(onData: _onData, onHandshake: _onHandshakeMessage, onClosed: _onTransportClosed);
++    _transport.listen(onData: _receiveOriginal, onHandshake: _onHandshakeMessage, onClosed: _onTransportClosed);
+     if (done.isCompleted) return done.future;
+     try {
+       await _transport.sendHandshake(1, _noise.writeHandshake());
+@@ -240,7 +245,14 @@
+       for (final fragment in frames) {
+         timer?.reset();
+         final counter = _noise.sendingCounter;
+-        await _transport.send(_noise.encrypt(fragment), counter: counter);
++        final path = _handoff?.path;
++        if (path == null) {
++          await _transport.send(_noise.encrypt(fragment), counter: counter);
++        } else {
++          checkControlHealth();
++          if (_closed) throw const SecureChannelException('CONNECTION_FAILED', 'Control lease expired.');
++          await path.send(_noise.encrypt(fragment), counter: counter);
++        }
+         // Relay: target 1 MiB/s for negotiated large messages, including send time.
+         if (timer != null && fragment != frames.last) {
+           final delay = (fragment.length * 1000 / (1024 * 1024)).ceil() - timer.elapsedMilliseconds;
+@@ -263,6 +275,8 @@
+     if (_closed) return;
+     _closed = true;
+     _closedReason = reason;
++    _handoff?.path.close();
++    _handoff = null;
+     _noise.destroy();
+     _incoming.reset();
+     _outgoing.reset();
+diff --git a/packages/dsh_remote/lib/src/transport/relay_transport.dart b/packages/dsh_remote/lib/src/transport/relay_transport.dart
+--- a/packages/dsh_remote/lib/src/transport/relay_transport.dart
++++ b/packages/dsh_remote/lib/src/transport/relay_transport.dart
+@@ -73,7 +73,7 @@
+ /// modern Servers allow multiple concurrent client Control sockets for
+ /// distinct Hosts (while replacing a Host's own duplicate socket or an older
+ /// connection to the same Host with `CONNECTION_REPLACED`, close code 4003).
+-class RelayTransport implements LeaseAwareTransport {
++class RelayTransport implements UpgradeSource {
+   RelayTransport._(
+     this._socket,
+     this._deviceId,
+@@ -111,6 +111,7 @@
+     Duration timeout = const Duration(seconds: 10),
+     ControlSocketConnector? connector,
+     bool Function()? isCancelled,
++    void Function(void Function() cancel)? onOpening,
+     ControlTracer? tracer,
+     bool offerDirect = false,
+     List<RemoteTransportMode>? preferredTransports,
+@@ -166,6 +167,9 @@
+       isCancelled,
+     );
+     try {
++      onOpening?.call(() => transport._fail(
++        const RemoteTransportClosed('CLIENT_CLOSED', 'Connection attempt retired.', retryable: false),
++      ));
+       await transport._open(accessToken).timeout(timeout);
+       transport._ready = null;
+       if (transport.directTransports.isEmpty) await transport.selectRelay();
+@@ -179,6 +183,8 @@
+     }
+   }
+ 
++  // A relay-only client cannot retire its data sockets for a direct leg.
++  // Keep paired relay recovery available to it.
+   static const List<String> _relayOffered = [
+     relayResumeCapability,
+     'transport.relay',
+@@ -186,8 +192,10 @@
+     gatewayDiscoveryCapability,
+   ];
+   static const List<String> _directOffered = [
++    // An in-band upgrade closes both original relay data sockets. The
++    // node-bound relay lease cannot migrate with it. Negotiate this before
++    // either endpoint obtains a ticket, never abandon an existing lease.
+     webRtcResumeCapability,
+-    relayResumeCapability,
+     'transport.lan',
+     'transport.p2p',
+     'transport.turn',
+@@ -232,6 +240,32 @@
+   String? _relayRecoveryTicket;
+   ControlLease? _lease;
+   bool Function()? _webRtcAlive;
++  bool Function()? _replacementAlive;
++
++  @override
++  bool get permitsDirect => !_closed && _controlReady &&
++      (_direct.contains('lan') || _direct.contains('p2p'));
++
++  // The original lease/ticket is tied to this tunnel. Retire only the data
++  // socket, including a remote detach racing the drain acknowledgement.
++  @override
++  void beginDrain(bool Function() replacementAlive) => _replacementAlive = replacementAlive;
++
++  @override
++  void finishDrain() {
++    final data = _data;
++    _data = null;
++    _dataReady = false;
++    unawaited(data?.close(1000).catchError((Object _) {}));
++  }
++
++  void _dataLost(RemoteTransportClosed reason) {
++    if (_replacementAlive?.call() == true) {
++      finishDrain();
++    } else {
++      _fail(reason);
++    }
++  }
+ 
+   /// Relay node data socket, once assigned.
+   WebSocket? _data;
+@@ -605,12 +639,12 @@
+       },
+       onError: (Object _) {
+         if (identical(_data, socket)) {
+-          _fail(const RemoteTransportClosed('CONNECTION_FAILED', 'Relay data socket failed.'));
++          _dataLost(const RemoteTransportClosed('CONNECTION_FAILED', 'Relay data socket failed.'));
+         }
+       },
+       onDone: () {
+         if (identical(_data, socket)) {
+-          _fail(RemoteTransportClosed('CONNECTION_FAILED', 'Relay data socket closed.', closeCode: socket.closeCode));
++          _dataLost(RemoteTransportClosed('CONNECTION_FAILED', 'Relay data socket closed.', closeCode: socket.closeCode));
+         }
+       },
+       cancelOnError: true,
+@@ -664,7 +698,7 @@
+         final opening = _dataOpening;
+         if (opening != null && !opening.isCompleted) opening.complete();
+       case 'relay.detach':
+-        _fail(const RemoteTransportClosed('CONNECTION_FAILED', 'The Host detached from the Relay node.'));
++        _dataLost(const RemoteTransportClosed('CONNECTION_FAILED', 'The Host detached from the Relay node.'));
+       case 'ping':
+         _sendData('pong', p);
+       case 'relay':
+@@ -714,7 +748,7 @@
+   /// provisional failed attempt never registers a recoverable data plane.
+   void confirmWebRtcDataPlane(bool Function() isAlive) => _webRtcAlive = isAlive;
+ 
+-  bool get _dataPlaneAlive => _webRtcAlive?.call() ?? (_dataReady && _data?.readyState == WebSocket.open);
++  bool get _dataPlaneAlive => _replacementAlive?.call() ?? _webRtcAlive?.call() ?? (_dataReady && _data?.readyState == WebSocket.open);
+ 
+   @override
+   void markSecureReady() {
+@@ -958,6 +992,7 @@
+     _relayRecoveryTicket = null;
+     _relayAssignment = null;
+     _webRtcAlive = null;
++    _replacementAlive = null;
+     _dataReady = false;
+     _backlog.clear();
+     final data = _data;
+diff --git a/packages/dsh_remote/lib/src/transport/transport.dart b/packages/dsh_remote/lib/src/transport/transport.dart
+--- a/packages/dsh_remote/lib/src/transport/transport.dart
++++ b/packages/dsh_remote/lib/src/transport/transport.dart
+@@ -139,6 +139,24 @@
+   void checkControlHealth();
+ }
+ 
++/// A data path that can be retired independently of its Control socket.
++/// The Host must also advertise remote.transport.upgrade.v1.
++abstract interface class UpgradeSource implements LeaseAwareTransport {
++  bool get permitsDirect;
++  void beginDrain(bool Function() replacementAlive);
++  void finishDrain();
++}
++
++/// A verified, ordered data channel for the *same* authorized connection.
++/// Frames on this path always carry a sequence number.
++abstract interface class DirectPath {
++  RemoteTransportMode get mode;
++  bool get alive;
++  void bind(TransportDataHandler receive, void Function() closed);
++  Future<void> send(Uint8List ciphertext, {required int counter});
++  void close();
++}
++
+ /// Thrown while establishing a transport (Control handshake, connect
+ /// request). [code] as in [RemoteTransportClosed].
+ class RemoteTransportException implements Exception {
+diff --git a/packages/dsh_remote/lib/src/transport/webrtc_transport.dart b/packages/dsh_remote/lib/src/transport/webrtc_transport.dart
+--- a/packages/dsh_remote/lib/src/transport/webrtc_transport.dart
++++ b/packages/dsh_remote/lib/src/transport/webrtc_transport.dart
+@@ -45,7 +45,7 @@
+ /// chunks above 8 KiB). An active DataChannel closing ends the connection;
+ /// a reconnect negotiates a new one with a new Noise session. Control loss can
+ /// recover while its authorization lease and the DataChannel remain valid.
+-class WebRtcTransport implements LeaseAwareTransport {
++class WebRtcTransport implements UpgradeSource {
+   WebRtcTransport._(this._control);
+ 
+   /// Negotiates a DataChannel for [control], which must have returned from
+@@ -68,10 +68,12 @@
+     Duration timeout = const Duration(seconds: 8),
+     Duration iceServersTimeout = const Duration(seconds: 10),
+     bool relayOnly = false,
++    bool fastLan = false,
++    Duration? handoverLimit,
+   }) async {
+     final transport = WebRtcTransport._(control).._relayOnly = relayOnly;
+     try {
+-      await transport._negotiate(connector, iceServers, timeout, iceServersTimeout);
++      await transport._negotiate(connector, iceServers, timeout, iceServersTimeout, fastLan, handoverLimit);
+       return transport;
+     } on Object catch (error) {
+       transport.checkControlHealth();
+@@ -94,6 +96,23 @@
+   Duration? _roundTripTime;
+   RemotePeerNetworkInfo? _peerNetwork;
+   bool _relayOnly = false;
++  bool _draining = false;
++
++  @override
++  bool get permitsDirect => !_closed && _mode == RemoteTransportMode.turn && _control.permitsDirect;
++
++  @override
++  void beginDrain(bool Function() replacementAlive) {
++    _draining = true;
++    _control.beginDrain(replacementAlive);
++  }
++
++  @override
++  void finishDrain() {
++    final old = _peer;
++    _peer = null;
++    if (old != null) unawaited(_closePeer(old));
++  }
+   bool _answering = false;
+   final RtcChunkCodec _outgoing = RtcChunkCodec();
+   final RtcChunkCodec _incoming = RtcChunkCodec();
+@@ -147,6 +166,8 @@
+     Future<List<RemoteIceServer>> Function(String connectionId) fetchIceServers,
+     Duration localTimeout,
+     Duration iceServersTimeout,
++    bool fastLan,
++    Duration? handoverLimit,
+   ) async {
+     final opening = _opening = Completer<void>();
+     // Awaited below; failures may land before that.
+@@ -180,7 +201,10 @@
+     }
+     const ceiling = Duration(seconds: 15);
+     final serverTimeout = _control.webrtcFallbackTimeout;
+-    final timeout = serverTimeout == null ? localTimeout : (serverTimeout > ceiling ? ceiling : serverTimeout);
++    final normal = serverTimeout == null ? localTimeout : (serverTimeout > ceiling ? ceiling : serverTimeout);
++    const quick = Duration(milliseconds: 2500);
++    final budget = fastLan && normal > quick ? quick : normal;
++    final timeout = handoverLimit != null && handoverLimit < budget ? handoverLimit : budget;
+     final RemotePeerConnection peer;
+     try {
+       // The deadline includes native creation and offer generation: either
+@@ -234,7 +258,7 @@
+         iceTransportPolicy: _relayOnly ? RemoteIceTransportPolicy.relay : RemoteIceTransportPolicy.all,
+         onIceCandidate: (candidate) {
+           if (_closed) return;
+-          if (!_relayOnly && _isRelayCandidate(candidate)) return;
++          if (!_relayOnly && isRelayCandidate(candidate)) return;
+           final early = _earlyCandidates;
+           if (early != null) {
+             early.add(candidate);
+@@ -249,7 +273,7 @@
+         },
+         onMessage: _receive,
+         onClosed: (reason) {
+-          if (_closed) return;
++          if (_closed || _draining) return;
+           if (_opening != null) {
+             if (!opening.isCompleted) opening.completeError(WebRtcUnavailable(reason));
+             // Even after onOpen, stats/selection still belong to this attempt.
+@@ -269,7 +293,7 @@
+     _check();
+     final offer = await peer.createOffer(remoteDataChannelLabel);
+     _check();
+-    _control.sendSignal('signal.offer', {'sdp': _relayOnly ? offer : _withoutRelayCandidates(offer)});
++    _control.sendSignal('signal.offer', {'sdp': _relayOnly ? offer : withoutRelayCandidates(offer)});
+     final early = _earlyCandidates!;
+     _earlyCandidates = null;
+     for (final candidate in early) {
+@@ -336,10 +360,10 @@
+         if (_answered || _answering) return;
+         _answering = true;
+         final answer = p['sdp']! as String;
+-        unawaited(_applyAnswer(peer, _relayOnly ? answer : _withoutRelayCandidates(answer)));
++        unawaited(_applyAnswer(peer, _relayOnly ? answer : withoutRelayCandidates(answer)));
+       case 'signal.ice':
+         final candidate = asMap(p['candidate'])!;
+-        if (!_relayOnly && _isRelayCandidate(candidate)) return;
++        if (!_relayOnly && isRelayCandidate(candidate)) return;
+         if (_answered) {
+           unawaited(peer.addIceCandidate(candidate).catchError((Object _) {}));
+         } else {
+@@ -351,12 +375,12 @@
+     }
+   }
+ 
+-  static bool _isRelayCandidate(JsonMap candidate) =>
++  static bool isRelayCandidate(JsonMap candidate) =>
+       RegExp(r'(?:^|\s)typ\s+relay(?:\s|$)', caseSensitive: false).hasMatch('${candidate['candidate'] ?? ''}');
+ 
+-  static String _withoutRelayCandidates(String sdp) => sdp
++  static String withoutRelayCandidates(String sdp) => sdp
+       .split('\n')
+-      .where((line) => !line.trimLeft().startsWith('a=candidate:') || !_isRelayCandidate({'candidate': line}))
++      .where((line) => !line.trimLeft().startsWith('a=candidate:') || !isRelayCandidate({'candidate': line}))
+       .join('\n');
+ 
+   Future<void> _applyAnswer(RemotePeerConnection peer, String sdp) async {

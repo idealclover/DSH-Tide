@@ -106,6 +106,7 @@ const _streamEndpoints = <String>{
   'officeToPdf/generation',
   'remoteAccess/follow',
   'sessionStatus/follow',
+  'session/searchStream',
   'session/control',
   'session/follow',
   'sessionAutoResume/watch',

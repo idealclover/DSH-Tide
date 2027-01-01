@@ -77,6 +77,8 @@ class RemoteRpcClient {
 
   SecureChannel get channel => _channel;
 
+  bool get canStartRequest => !isClosed && _pending.length < maxPendingRpc;
+
   /// Time since the Host last sent anything (a reply, event or stream frame).
   Duration get sinceInbound => _sinceInbound.elapsed;
 

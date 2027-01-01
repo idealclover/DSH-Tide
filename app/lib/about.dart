@@ -2,7 +2,10 @@ import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
+import 'device.dart';
+import 'file_view.dart';
+import 'updates.dart';
+import 'update_view.dart';
 import 'style.dart';
 
 const acknowledgementLinks = {
@@ -28,7 +31,7 @@ class AboutTide extends StatefulWidget {
 
 class _AboutTideState extends State<AboutTide> {
   bool? night;
-  String version = '0.6.0';
+  String version = '0.10.15';
   @override
   void initState() {
     super.initState();
@@ -37,6 +40,7 @@ class _AboutTideState extends State<AboutTide> {
 
   Future<void> _read() async {
     try {
+      if (harmony) return;
       final info = await PackageInfo.fromPlatform();
       if (mounted && info.version.isNotEmpty) {
         setState(() => version = info.version);
@@ -49,8 +53,7 @@ class _AboutTideState extends State<AboutTide> {
   Future<void> visit(String url) async {
     final uri = Uri.parse(url);
     try {
-      if (await (widget.openLink?.call(uri) ??
-          launchUrl(uri, mode: LaunchMode.externalApplication))) {
+      if (await (widget.openLink?.call(uri) ?? openExternal(uri))) {
         return;
       }
     } on Object {
@@ -141,6 +144,8 @@ class _AboutTideState extends State<AboutTide> {
                 ],
               ),
             ),
+            if (TideUpdater.shared case final service?)
+              CheckUpdateButton(service),
           ],
         ),
         const SizedBox(height: 13),
@@ -215,7 +220,7 @@ class _AboutTideState extends State<AboutTide> {
                         onPressed: () => visit(e.value),
                         style: TextButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 5),
-                          minimumSize: const Size(44, 44),
+                          minimumSize: const Size(48, 48),
                         ),
                         child: Text(
                           e.key,
@@ -245,7 +250,7 @@ class _AboutTideState extends State<AboutTide> {
           onTap: () => visit(e.value),
           borderRadius: BorderRadius.circular(10),
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 44),
+            constraints: const BoxConstraints(minHeight: 48),
             child: Row(
               children: [
                 Icon(Icons.circle, size: 6, color: ctx.c.primary),
@@ -275,17 +280,45 @@ class _AboutTideState extends State<AboutTide> {
           TextButton.icon(
             onPressed: () => sheet(
               ctx,
-              const Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Section('连接与隐私'),
-                  Hint(
-                    '潮信通过 DSH Remote 与选中的电脑加密通信。可用时使用局域网或 P2P 直连，也可经 TURN 或 Relay 中继。首页显示实际连接方式。',
-                  ),
-                  Hint('设备凭据和指纹保存在系统安全存储中。草稿仅在当前连接的内存里保留。相机和相册仅用于识别你提供的配对码。'),
-                  Hint('阅读记录由电脑维护。打赏和致谢链接在外部应用打开。'),
-                ],
+              Builder(
+                builder: (panel) => Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Section('连接与隐私'),
+                    Hint(
+                      '潮信通过 DSH Remote 与选中的电脑加密通信。可用时使用局域网或 P2P 直连，也可经 TURN 或 Relay 中继。首页显示实际连接方式。',
+                    ),
+                    Hint('设备凭据和指纹保存在系统安全存储中。相机和相册仅在扫码或选择附件时使用。'),
+                    Hint('附件预览缓存在本机，保留 7 天，容量上限 512 MB。清理不影响已下载的文件和草稿。'),
+                    TextButton.icon(
+                      icon: const Icon(CupertinoIcons.trash, size: 17),
+                      label: const Text('清除预览缓存'),
+                      onPressed: () async {
+                        if (!await ask(
+                          ctx,
+                          '清除预览缓存？',
+                          '保留已下载的文件和草稿。其他附件下次打开时可能需要重新下载。',
+                          '清除',
+                        )) {
+                          return;
+                        }
+                        final ok = await maintainFileCache(clear: true);
+                        if (ctx.mounted &&
+                            panel.mounted &&
+                            ModalRoute.isCurrentOf(panel) == true) {
+                          Navigator.pop(panel);
+                          ctx.tell(ok ? '预览缓存已清除' : '部分缓存未能清除，请稍后再试。');
+                        }
+                      },
+                    ),
+                    Hint('阅读记录由电脑维护。打赏和致谢链接在外部应用打开。'),
+                    if (TideUpdater.shared != null)
+                      const Hint(
+                        '检查更新时仅从潮信的下载站读取版本信息，不发送账号或会话内容。自动检查可以在「检查更新」中关闭。',
+                      ),
+                  ],
+                ),
               ),
             ),
             icon: const Icon(CupertinoIcons.lock_shield, size: 17),

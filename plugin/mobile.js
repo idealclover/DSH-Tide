@@ -44,13 +44,114 @@ export function pageInput(v) {
   return v
 }
 
+const levelToken = (v) => string(v, 64) && /^[A-Za-z0-9][A-Za-z0-9_.:+-]*$/u.test(v)
+const catalogId = (v) => string(v, 256) && v.length > 0 && !/[\x00-\x1f\x7f]/u.test(v)
+
 function modelInput(v) {
-  if (!object(v) || !external(v.engine) || typeof v.refresh !== 'boolean')
+  if (!object(v) || typeof v.refresh !== 'boolean') throw TypeError('Invalid Tide catalog')
+  if (v.engine === 'dsh') {
+    if (v.quotaOnly !== undefined || !Array.isArray(v.native) || v.native.length > 256 ||
+        !v.native.every(row => object(row) && catalogId(row.provider) && catalogId(row.id)))
+      throw TypeError('Invalid native model references')
+  } else if (!external(v.engine) || (v.quotaOnly !== undefined && typeof v.quotaOnly !== 'boolean')) {
     throw TypeError('Invalid Tide catalog')
+  }
   return v
 }
 
-export function catalogRows(rows) {
+// Use the same provider-specific key and fallback as Together's desktop picker.
+// Never return the settings map or preferences for unrelated models.
+function remembered(prefs, engine, id, provider) {
+  if (prefs.modelAvailability?.[engine]?.[id] === false) return
+  const levels = prefs.modelEfforts
+  const specific = provider && levels?.[`${engine}/${provider}/${id}`]
+  const value = specific || levels?.[`${engine}/${id}`]
+  return levelToken(value) ? value : undefined
+}
+
+export function nativePreferences(prefs, request) {
+  const { native } = modelInput(request)
+  return { efforts: native.map(({provider, id}) => remembered(prefs, 'dsh', id, provider) ?? null) }
+}
+
+export function desktopSelection(prefs, providers, getNative) {
+  const last = prefs.rememberSelection === false ? undefined : prefs.lastSelection
+  if (last && last.harness !== 'dsh') {
+    const engine = last.harness
+    if (!external(engine) || !providers?.includes(engine)) return
+    const fallback = prefs.defaults?.[engine]
+    const id = last.model ?? fallback?.model
+    if (!catalogId(id) || prefs.modelAvailability?.[engine]?.[id] === false) return
+    const effort = last.effort ?? (last.model == null ? fallback?.effort : undefined)
+    return { engine, id, ...(levelToken(effort) ? { effort } : {}) }
+  }
+  if (providers != null && !last) return
+  const native = getNative?.()
+  if (!catalogId(native?.provider) || !catalogId(native.model) ||
+      prefs.modelAvailability?.dsh?.[native.model] === false) return
+  const effort = native.reasoningEffort
+  return { engine: 'dsh', provider: native.provider, id: native.model,
+    ...(levelToken(effort) ? { effort } : {}) }
+}
+
+// Only return percentage windows. Free-form account labels, balances,
+// credentials and the raw provider response must never cross Remote.
+export function quotaWindows(quota, engine, now = Date.now()) {
+  if (quota?.status !== 'ready' || !Array.isArray(quota.windows)) return []
+  const rows = []
+  for (const w of quota.windows) {
+    if (!Number.isFinite(w?.usedPercent) || w.unlimited) continue
+    const reset = Number.isSafeInteger(w.resetsAt) && w.resetsAt > 0 ? w.resetsAt : null
+    if (reset && reset <= now) continue
+    // Same primary pool as Together's composer when there is no model hint.
+    const secondary =
+      (engine === 'codex' && !!w.label) ||
+      (engine === 'claude' && w.pool !== 'all') ||
+      (engine === 'zcode' && w.pool === 'tools')
+    const row = { remaining: Math.max(0, Math.min(100, 100 - w.usedPercent)) }
+    if (secondary) row.secondary = true
+    if (Number.isSafeInteger(w.minutes) && w.minutes > 0) row.minutes = w.minutes
+    if (w.period === 'month') row.monthly = true
+    if (reset) row.resetsAt = reset
+    if (engine === 'antigravity' && typeof w.label === 'string') {
+      if (/^Gemini(?: (?:models?|pool))?$/i.test(w.label)) row.pool = 'Gemini'
+      if (/^Claude (?:and|&) GPT(?: models?)?$/i.test(w.label)) row.pool = 'Claude / GPT'
+    }
+    rows.push(row)
+    if (rows.length === 12) break
+  }
+  return rows
+}
+
+// Only advertised choices may cross Remote, never arbitrary provider data.
+function reasoningOptions(item, availability) {
+  if (!Array.isArray(item?.reasoningEfforts)) return {}
+  const disabled = new Set()
+  if (Array.isArray(item.reasoningModelAliases)) {
+    for (const alias of item.reasoningModelAliases) {
+      if (typeof alias?.id === 'string' && availability?.[alias.id] === false)
+        disabled.add(alias.effort)
+    }
+  }
+  const efforts = new Map()
+  for (const level of item.reasoningEfforts) {
+    const id = level?.id
+    if (!levelToken(id) ||
+        disabled.has(id) || efforts.has(id)) continue
+    const name = string(level.name, 64) && !/[\x00-\x1f\x7f]/u.test(level.name)
+      ? level.name.trim() : ''
+    efforts.set(id, { id, name: name || id })
+    if (efforts.size === 16) break
+  }
+  if (!efforts.size) return {}
+  const preferred = item.defaultReasoningEffort
+  return {
+    reasoningEfforts: [...efforts.values()],
+    ...(efforts.has(preferred) ? { defaultReasoningEffort: preferred } : {}),
+  }
+}
+
+export function catalogRows(rows, availability, engine, prefs) {
   const found = new Map()
   for (const item of rows ?? []) {
     const id = typeof item === 'string' ? item : item?.id
@@ -62,8 +163,16 @@ export function catalogRows(rows) {
     )
       continue
     const label = item?.name || item?.label || item?.displayName
-    if (!found.has(id))
-      found.set(id, { id, name: string(label, 256) && label.trim() ? label.trim() : id })
+    if (!found.has(id)) {
+      const options = reasoningOptions(item, availability)
+      const saved = prefs && remembered(prefs, engine, id)
+      const usable = saved && options.reasoningEfforts?.some(level => level.id === saved)
+      found.set(id, {
+        id, name: string(label, 256) && label.trim() ? label.trim() : id,
+        ...options,
+        ...(usable ? { rememberedEffort: saved } : {}),
+      })
+    }
     if (found.size === 512) break
   }
   return [...found.values()]
@@ -100,8 +209,9 @@ async function preferences(providers) {
     )
     const stat = await file.stat()
     if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return {}
-    const { favoriteModels, modelAvailability } = JSON.parse(await file.readFile('utf8'))
-    return { favoriteModels, modelAvailability }
+    const { favoriteModels, modelAvailability, modelEfforts, lastSelection, rememberSelection, defaults } =
+      JSON.parse(await file.readFile('utf8'))
+    return { favoriteModels, modelAvailability, modelEfforts, lastSelection, rememberSelection, defaults }
   } catch {
     return {}
   } finally {
@@ -123,7 +233,7 @@ export function visibleFavorites(prefs, providers) {
     const key = JSON.stringify([engine, provider, model.id])
     if (keys.has(key)) continue
     keys.add(key)
-    result.push({ engine, ...model, ...(provider ? { provider } : {}) })
+    result.push({ engine, id: model.id, name: model.name, ...(provider ? { provider } : {}) })
     if (result.length === 96) break
   }
   return result
@@ -190,12 +300,25 @@ export function summaries(rows) {
   )
 }
 
+// DSH 0.4 keeps the workspace's main directory in its default environment.
+// Preserve membership even when an environment has just been removed.
+export function mobileWorkspaces(registry) {
+  return registry.list().map((space) => {
+    const { id, title, sessionIds, defaultEnvironmentId } = space
+    if (!defaultEnvironmentId) return space
+    let path
+    try { path = registry.environments.mainDirectory(defaultEnvironmentId) }
+    catch { /* Search can fall back to the session's own directory. */ }
+    return { id, title, sessionIds, path }
+  })
+}
+
 // Keyset pagination is stable when a new session arrives above the cursor.
 // Apply visibility and duplicate suppression across the whole index FIRST.
 export function pageOf(
   index,
   request,
-  { allowed, archive, spaces, unread, providers, pins = [], favorites = [] },
+  { allowed, archive, spaces, unread, providers, pins = [], favorites = [], inherited },
 ) {
   const labels = new Map()
   for (const w of spaces) {
@@ -206,10 +329,10 @@ export function pageOf(
   if (!request.extra) for (const row of visible) if (!row.tag) for (const tag of row.tags) tags.add(tag)
   const { engine, workspace, tab, cursor } = request
   const query = request.query.trim().toLowerCase()
-  // A pin can be years away from page one. Only send up to four visible
-  // summaries, independently of (and without advancing) the page cursor.
-  const wanted = new Set(!query && !cursor && tab === 'all' ? pins : [])
-  const pinRows = new Map()
+  // The top card has its own bounded scope. Select candidates before the
+  // inbox tab; reuse summaries already on the page by reference.
+  const suggest = !query && !cursor
+  const recent = [], wanted = new Set(suggest ? pins : []), pinRows = new Map()
   const available = new Set(),
     items = []
   let more = false,
@@ -223,7 +346,8 @@ export function pageOf(
     if ((workspace && space?.id !== workspace) || (engine && row.engine !== engine)) continue
     const fresh = unread.has(id)
     if (fresh) unreadCount++
-    if (wanted.has(id)) pinRows.set(id, item)
+    if (suggest && recent.length < 12) recent.push(item)
+    else if (wanted.has(id)) pinRows.set(id, item)
     if (more || (tab === 'unread' && !fresh) || (tab === 'running' && !item.running)) continue
     if (cursor && (item.updatedAt > cursor.at || (item.updatedAt === cursor.at && id <= cursor.id)))
       continue
@@ -244,17 +368,18 @@ export function pageOf(
     else items.push(item)
   }
   const last = items.at(-1)
-  const pinned = []
+  const candidates = [...recent]
   for (const id of wanted) {
     const item = pinRows.get(id)
-    if (item && !items.includes(item)) pinned.push(item)
-    if (pinned.length === 4) break
+    if (item) candidates.push(item)
+    if (candidates.length === recent.length + 4) break
   }
+  const suggestions = candidates.map((item) => items.includes(item) ? item.sessionId : item)
   return {
     items,
     engines: [...available],
     providers,
-    ...(cursor ? {} : { pinned, favorites }),
+    ...(cursor ? {} : { suggestions, favorites, ...(inherited ? { inherited } : {}) }),
     unreadCount,
     next: more ? { at: last.updatedAt, id: last.sessionId } : null,
   }
@@ -275,7 +400,7 @@ const manifest = {
       {
         key: namespace,
         exportName: 'TideCatalog',
-        description: 'Read mobile session pages, model names and session attachments',
+        description: 'Read mobile session pages, model choices, reasoning levels and session attachments',
         tags: [],
         members: Object.keys(methods).map((name) => ({
           kind: 'method',
@@ -360,10 +485,19 @@ export function installMobile(ctx) {
         }
         const providers = await detectedAgents(c)
         const prefs = request.cursor ? {} : await preferences(providers)
+        let inherited
+        if (!request.cursor) {
+          try {
+            inherited = desktopSelection(prefs, providers, () => c.get('agentDefaultModel', false)?.currentSelection())
+          } catch {
+            // An unconfigured provider must not prevent browsing sessions.
+          }
+        }
         return pageOf(cache.index, request, {
+          inherited,
           allowed: (id) => c.remoteAccess.allows({ kind: 'session', id }),
           archive: new Set(c.workspaceRegistry.archivedSessionIds),
-          spaces: c.workspaceRegistry.list(),
+          spaces: mobileWorkspaces(c.workspaceRegistry),
           unread,
           providers,
           pins: c.workspaceRegistry.pinnedSessionIds,
@@ -373,16 +507,24 @@ export function installMobile(ctx) {
       async models(request) {
         const c = this.ctx
         owner(c)
+        if (request.engine === 'dsh') {
+          const prefs = await preferences(c.get('federatedHarness', false))
+          return nativePreferences(prefs, request)
+        }
         const service = c.get('federatedHarnessModels')
         const providers = await detectedAgents(c)
         if (!service || !providers?.includes(request.engine)) return { available: false, models: [] }
+        if (request.quotaOnly) {
+          const quota = await service.nativeQuota?.(request.engine)
+          return { windows: quotaWindows(quota, request.engine), refreshing: quota?.refreshing === true }
+        }
         const result = await service.models(request.engine, request.refresh ? true : 'if-stale')
         const prefs = await preferences(providers)
         const allowed = prefs.modelAvailability?.[request.engine]
         return {
           available: result.ok === true,
           models: result.ok
-            ? catalogRows(result.models).filter((row) => allowed?.[row.id] !== false)
+            ? catalogRows(result.models, allowed, request.engine, prefs).filter((row) => allowed?.[row.id] !== false)
             : [],
         }
       }

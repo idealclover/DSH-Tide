@@ -5,6 +5,7 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:typed_data';
 
 import '../crypto/noise_ik.dart';
@@ -12,6 +13,8 @@ import '../protocol/control.dart';
 import '../protocol/messages.dart';
 import '../transport/transport.dart';
 import '../transport/webrtc_transport.dart';
+
+part 'direct_handoff.dart';
 
 /// Why a secure channel ended.
 class SecureChannelClosed {
@@ -44,9 +47,9 @@ class SecureChannelException implements Exception {
 ///   Host's static key must equal the pinned [hostIdentityKey].
 /// * Sending: Remote message bytes (4 MiB, negotiated 16 MiB) → DSHF fragments (> 48 KiB)
 ///   → one Noise message each, sent strictly in nonce order.
-/// * Receiving: the Relay `counter` must equal the next Noise receive nonce;
-///   any duplicate, gap, reorder, forgery or framing error closes the
-///   channel (fail closed). There is no rekey (upstream roadmap).
+/// * Each frame must match the next receive counter. During an in-band
+///   upgrade a bounded queue can hold the new leg until its predecessor
+///   drains. Duplicates, unresolved gaps and invalid frames fail closed.
 class SecureChannel {
   SecureChannel._(this._transport, this._noise);
 
@@ -98,10 +101,12 @@ class SecureChannel {
   bool _closed = false;
   Future<void> _sendTail = Future.value();
 
-  RemoteTransportMode get mode => _transport.mode;
+  _Handoff? _handoff;
+  RemoteTransportMode get mode => _handoff?.path.mode ?? _transport.mode;
 
   /// A selected P2P label alone is not proof of a direct ICE path.
   RemoteTransportMode? get verifiedMode {
+    if (_handoff != null) return _handoff!.path.mode;
     final transport = _transport;
     return transport is WebRtcTransport ? transport.actualMode : transport.mode;
   }
@@ -129,7 +134,7 @@ class SecureChannel {
     final done = _handshakeDone = Completer<void>();
     // listen may synchronously replay closure before the awaited send starts.
     done.future.ignore();
-    _transport.listen(onData: _onData, onHandshake: _onHandshakeMessage, onClosed: _onTransportClosed);
+    _transport.listen(onData: _receiveOriginal, onHandshake: _onHandshakeMessage, onClosed: _onTransportClosed);
     if (done.isCompleted) return done.future;
     try {
       await _transport.sendHandshake(1, _noise.writeHandshake());
@@ -240,7 +245,14 @@ class SecureChannel {
       for (final fragment in frames) {
         timer?.reset();
         final counter = _noise.sendingCounter;
-        await _transport.send(_noise.encrypt(fragment), counter: counter);
+        final path = _handoff?.path;
+        if (path == null) {
+          await _transport.send(_noise.encrypt(fragment), counter: counter);
+        } else {
+          checkControlHealth();
+          if (_closed) throw const SecureChannelException('CONNECTION_FAILED', 'Control lease expired.');
+          await path.send(_noise.encrypt(fragment), counter: counter);
+        }
         // Relay: target 1 MiB/s for negotiated large messages, including send time.
         if (timer != null && fragment != frames.last) {
           final delay = (fragment.length * 1000 / (1024 * 1024)).ceil() - timer.elapsedMilliseconds;
@@ -263,6 +275,8 @@ class SecureChannel {
     if (_closed) return;
     _closed = true;
     _closedReason = reason;
+    _handoff?.path.close();
+    _handoff = null;
     _noise.destroy();
     _incoming.reset();
     _outgoing.reset();

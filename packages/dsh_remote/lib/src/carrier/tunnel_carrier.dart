@@ -15,8 +15,10 @@ import 'dart:typed_data';
 import 'package:dsh_client/dsh_client.dart';
 
 import '../channel/rpc_client.dart';
+import '../channel/secure_channel.dart' show DirectHandoff;
 import '../state.dart';
 import '../transport/transport.dart';
+import '../transport/direct_upgrade.dart';
 import '../util/bytes.dart';
 
 part 'remote_endpoints.dart';
@@ -58,10 +60,12 @@ class RemoteHostSession {
     this.harnessVersion,
     this.hasDsh = true,
     this.gatewayId,
-    this.transport = 'relay',
-    this.networkDiagnostics,
+    String transport = 'relay',
+    RemoteNetworkDiagnostics? networkDiagnostics,
     this.inspectNetwork,
-  });
+    DirectUpgrade? directUpgrade,
+    this.openingResponse,
+  }) : _transport = transport, _networkDiagnostics = networkDiagnostics, _directUpgrade = directUpgrade;
 
   final RemoteRpcClient rpc;
 
@@ -79,11 +83,15 @@ class RemoteHostSession {
 
   /// Agent-host gateway identity reported by `harness.transport.describe`, if any.
   final String? gatewayId;
-  final String transport;
+  String _transport;
+  String get transport => _transport;
+  final DirectUpgrade? _directUpgrade;
+  final Duration? openingResponse;
 
   /// Initial payload-free snapshot; [inspectNetwork] refreshes native stats
   /// on demand without sending a health probe or starting a polling timer.
-  final RemoteNetworkDiagnostics? networkDiagnostics;
+  RemoteNetworkDiagnostics? _networkDiagnostics;
+  RemoteNetworkDiagnostics? get networkDiagnostics => _networkDiagnostics;
   final Future<RemoteNetworkDiagnostics> Function()? inspectNetwork;
 
   // Generic transfer support is not evidence of file receipt support.
@@ -100,7 +108,34 @@ class RemoteHostSession {
 /// Opens a [RemoteHostSession]; throws [RemoteConnectException].
 /// [previous] is the failure of the last attempt (e.g. `TOKEN_EXPIRED`
 /// asks the opener to refresh the access token first).
-typedef RemoteSessionOpener = Future<RemoteHostSession> Function(RemoteFailure? previous);
+typedef RemoteSessionOpener = Future<RemoteHostSession> Function(RemoteFailure? previous, RemoteOpenAttempt attempt);
+
+/// One not-yet-installed session. The REST / native calls need not be
+/// cancellable: stop waiting for them, close the provisional socket now and
+/// make late completions inert. Never abandon a user trust decision.
+final class RemoteOpenAttempt {
+  RemoteOpenAttempt._();
+  final _retired = Completer<void>();
+  bool get cancelled => _retired.isCompleted;
+  bool waitingForTrust = false;
+  void Function()? _cleanup;
+
+  void onCancel(void Function() cleanup) {
+    if (cancelled) {
+      cleanup();
+    } else {
+      _cleanup = cleanup;
+    }
+  }
+
+  void _cancel() {
+    if (cancelled) return;
+    _retired.complete();
+    final cleanup = _cleanup;
+    _cleanup = null;
+    cleanup?.call();
+  }
+}
 
 /// [DshCarrier] over ds-harness-remote. Unary calls become
 /// `harness.remote.call`; each [DshMux] link is one secure connection whose
@@ -132,6 +167,14 @@ class RemoteTunnelCarrier extends DshCarrier
        _tracer = tracer;
 
   final String hostId;
+  PathMemory pathMemory = PathMemory();
+
+  /// Uses only the existing describe calls, including the initial handshake.
+  /// This is application round-trip time, not an ICE estimate or a new ping.
+  final _probeUpdates = StreamController<void>.broadcast();
+  Stream<void> get probeUpdates => _probeUpdates.stream;
+  Duration? get lastResponse => _session == null ? null : pathMemory._response;
+
   final RemoteSessionOpener _open;
 
   /// Ordinary unary deadline. Speech recognition has its own budget.
@@ -148,7 +191,9 @@ class RemoteTunnelCarrier extends DshCarrier
   final DshTracer? _tracer;
 
   RemoteHostSession? _session;
-  Future<RemoteHostSession>? _opening;
+  Future<RemoteHostSession?>? _opening;
+  RemoteOpenAttempt? _dial;
+  final _dialAge = Stopwatch();
   Timer? _health;
   Future<bool>? _probing;
   bool _closed = false;
@@ -193,6 +238,26 @@ class RemoteTunnelCarrier extends DshCarrier
   /// The live connection, if any.
   @override
   RemoteHostSession? get session => _session;
+
+  String? get directAttemptPhase => _session?._directUpgrade?.phase;
+  bool get canTryDirect => !_closed && _session?._directUpgrade?.supported == true;
+
+  /// Only cancels ICE before the irreversible drain. Never drops a live path.
+  void cancelDirectAttempt() => _session?._directUpgrade?.cancel();
+
+  Future<bool> tryDirect() async {
+    final live = _session;
+    final memory = pathMemory;
+    final upgrade = live?._directUpgrade;
+    if (_closed || live == null || upgrade == null || !await upgrade.tryDirect()) return false;
+    final diagnostics = await live.inspectNetwork?.call();
+    if (_closed || _session != live || live.isClosed) return false;
+    live._transport = live.rpc.channel.mode.name;
+    memory.verified();
+    live._networkDiagnostics = diagnostics;
+    if (_mux case final mux?) _deriveState(mux);
+    return true;
+  }
 
   /// False when the live Host session declared agents-only (no local DSH).
   bool get hasDsh => _session?.hasDsh ?? true;
@@ -259,14 +324,16 @@ class RemoteTunnelCarrier extends DshCarrier
       failure = _lastFailure ?? _failureFromError(mux.lastError);
     }
     final previous = _state;
-    if (previous != null && previous.phase == phase && previous.failure?.code == failure?.code) {
+    final transport = phase == RemoteConnectionPhase.connected ? (_session?.transport ?? 'relay') : null;
+    if (previous != null && previous.phase == phase && previous.failure?.code == failure?.code &&
+        previous.transport == transport) {
       return;
     }
     final next = RemoteConnectionState(
       phase,
       hostId: hostId,
       failure: failure,
-      transport: phase == RemoteConnectionPhase.connected ? (_session?.transport ?? 'relay') : null,
+      transport: transport,
       at: DateTime.now(),
     );
     _state = next;
@@ -284,14 +351,55 @@ class RemoteTunnelCarrier extends DshCarrier
   // ---------------------------------------------------------------------------
   // Session management
 
-  Future<RemoteHostSession> _ensureSession() {
-    if (_closed) return Future.error(const DshClosedException('remote carrier closed'));
-    final current = _session;
-    if (current != null && !current.isClosed) return Future.value(current);
-    return _opening ??= _openSession().whenComplete(() => _opening = null);
+  /// A foreground notification alone is not a reason to abandon a dial.
+  /// On explicit retry preserve the first two seconds of a fresh attempt.
+  void retryPending({bool networkChanged = false}) {
+    final mux = _mux;
+    if (_closed || mux == null ||
+        (mux.state != DshConnectionState.reconnecting && mux.state != DshConnectionState.connecting)) return;
+    final dial = _dial;
+    if (dial?.waitingForTrust == true) return;
+    if (networkChanged || _dialAge.elapsed >= const Duration(seconds: 2)) {
+      if (dial != null && _session == null) {
+        dial._cancel();
+        return;
+      }
+      // A socket installed but still waiting for $events.ready.
+      if (_session != null && mux.generation == null) {
+        mux.reconnect();
+        return;
+      }
+    }
+    mux.retryWaitingConnection();
   }
 
-  Future<RemoteHostSession> _openSession() async {
+  Future<RemoteHostSession> _ensureSession({bool forLink = false}) async {
+    while (!_closed) {
+      final current = _session;
+      if (current != null && !current.isClosed) return current;
+      final next = await (_opening ??= _beginOpening());
+      if (next != null) return next;
+      // Only the mux can replace a superseded attempt. Never carry an
+      // application request from the old network into the new session.
+      if (!forLink) throw const DshTransportException('Connection attempt superseded.');
+    }
+    throw const DshClosedException('remote carrier closed');
+  }
+
+  Future<RemoteHostSession?> _beginOpening() {
+    final dial = _dial = RemoteOpenAttempt._();
+    _dialAge..reset()..start();
+    return Future.any<RemoteHostSession?>([
+      _openSession(dial),
+      dial._retired.future.then<RemoteHostSession?>((_) => null),
+    ]).whenComplete(() {
+      dial._cleanup = null;
+      _dial = null;
+      _opening = null;
+    });
+  }
+
+  Future<RemoteHostSession?> _openSession(RemoteOpenAttempt dial) async {
     // A terminal failure (identity mismatch, replaced by another client,
     // signed out, ...) sticks until [reconnect]: never fight over the
     // connection or retry into a refused identity.
@@ -299,17 +407,22 @@ class RemoteTunnelCarrier extends DshCarrier
     if (sticky != null && !sticky.retryable) throw _toDshException(sticky);
     final RemoteHostSession session;
     try {
-      session = await _open(_lastFailure);
+      session = await _open(_lastFailure, dial);
     } on RemoteConnectException catch (error) {
+      if (dial.cancelled || _closed) return null;
       _recordFailure(error.failure);
       throw _toDshException(error.failure);
     }
-    if (_closed) {
+    if (_closed || dial.cancelled) {
       unawaited(session.close());
-      throw const DshClosedException('remote carrier closed');
+      return null;
     }
     _session = session;
+    final initial = session.networkDiagnostics?.transportMode;
+    if (initial == RemoteTransportMode.lan || initial == RemoteTransportMode.p2p) pathMemory.verified();
+    _probing = null;
     _lastFailure = null;
+    pathMemory._response = session.openingResponse;
     _lastCapabilities = session.capabilities;
     unawaited(
       session.rpc.done.then((reason) {
@@ -344,15 +457,36 @@ class RemoteTunnelCarrier extends DshCarrier
     final session = _session;
     if (session == null) return Future.value(true);
     session.rpc.channel.checkControlHealth();
-    return _probing ??= _check(session, timeout ?? healthTimeout).whenComplete(() => _probing = null);
+    if (session.rpc.channel.awaitingDrain) return Future.value(true);
+    return _probing ??= _check(session, timeout ?? healthTimeout).whenComplete(() {
+      if (identical(_session, session)) _probing = null;
+    });
   }
 
-  Future<bool> _check(RemoteHostSession session, Duration timeout) async {
+  Future<bool> _check(RemoteHostSession session, Duration timeout, {bool confirm = true}) async {
+    final elapsed = Stopwatch()..start();
+    final original = session.transport;
+    final memory = pathMemory;
     try {
       await session.rpc.call('harness.transport.describe', const <String, Object?>{}, timeout: timeout);
+      if (!_closed && identical(_session, session) && !session.isClosed && original == session.transport &&
+          identical(pathMemory, memory) && !session.rpc.channel.awaitingDrain) {
+        memory._response = elapsed.elapsed;
+        _probeUpdates.add(null);
+      }
     } on RemoteRpcException catch (error) {
       if (!error.isLocal || _session != session) return true; // a Host answer is a healthy channel
       if (error.code == 'RATE_LIMITED') return true; // No RPC slot was available to send the probe.
+      // A reply can sit behind a snapshot or handoff. Other authenticated
+      // traffic during the same interval proves this session is still alive.
+      if (error.code == 'RPC_TIMEOUT' && !session.isClosed) {
+        if (session.rpc.channel.awaitingDrain || session.transport != original) return true;
+        if (confirm) {
+          const grace = Duration(seconds: 1);
+          return _check(session, timeout < grace ? timeout : grace, confirm: false);
+        }
+        if (session.rpc.sinceInbound < elapsed.elapsed) return true;
+      }
       _recordFailure(RemoteFailure('CONNECTION_FAILED', 'Health check failed: ${error.message}', retryable: true));
       await session.close();
       return false;
@@ -765,7 +899,7 @@ class RemoteTunnelCarrier extends DshCarrier
 
   @override
   Future<DshMuxLink> openLink(MuxOptions options) async {
-    final session = await _ensureSession();
+    final session = await _ensureSession(forLink: true);
     return _TunnelLink(this, session);
   }
 
@@ -773,6 +907,7 @@ class RemoteTunnelCarrier extends DshCarrier
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _dial?._cancel();
     _health?.cancel();
     final session = _session;
     _session = null;
@@ -789,6 +924,7 @@ class RemoteTunnelCarrier extends DshCarrier
     // Waiting for their done notification would hold up logout and Host changes.
     unawaited(_failures.close());
     unawaited(_sessions.close());
+    unawaited(_probeUpdates.close());
     unawaited(_states.close());
   }
 }
@@ -1131,3 +1267,64 @@ bool _mayExceedJsonBytes(Object? value, int limit) {
 
 Future<T> _decodeLargeTransfer<T>(Uint8List bytes, T Function(String) decode) =>
     Isolate.run(() => decode(utf8.decode(bytes)), debugName: 'dsh-transfer-json');
+
+/// Per host/carrier and current default network only, in RAM. Neither an
+/// address nor the network name is consulted. Reset the object on handover.
+class PathMemory {
+  PathMemory({bool handover = false}) : _handover = handover;
+  final Stopwatch _clock = Stopwatch()..start();
+  bool _handover;
+  Duration? _fastUntil, _lastFast, _retryAt, _lastWake, _response;
+  int _misses = 0;
+
+  bool takeHandover() {
+    final active = _handover && _clock.elapsed < const Duration(seconds: 15);
+    _handover = false;
+    return active;
+  }
+
+  void verified() {
+    _response = null;
+    _fastUntil = null;
+    _retryAt = null;
+    _misses = 0;
+  }
+
+  void quickRecovery() {
+    final now = _clock.elapsed;
+    if (_lastFast == null || now - _lastFast! >= const Duration(seconds: 30)) {
+      _fastUntil = now + const Duration(seconds: 45);
+    }
+  }
+
+  Duration automaticDelay(Duration ordinary, {required bool resumed}) {
+    final now = _clock.elapsed;
+    final due = _retryAt;
+    if (due != null && due > now) {
+      final remaining = due - now;
+      // No network callback does not prove ICE is still blocked. Give a
+      // deliberate return one chance. Brief app switches never consume it.
+      const dwell = Duration(milliseconds: 1200);
+      if (resumed && _misses >= 2 && remaining > dwell &&
+          (_lastWake == null || now - _lastWake! >= const Duration(seconds: 30))) {
+        return dwell;
+      }
+      return remaining > ordinary ? remaining : ordinary;
+    }
+    const quick = Duration(milliseconds: 120);
+    if (_fastUntil != null && now < _fastUntil! && quick < ordinary) return quick;
+    return ordinary;
+  }
+
+  void beginning({required bool resumed}) {
+    if (resumed && _retryAt != null && _clock.elapsed < _retryAt!) _lastWake = _clock.elapsed;
+    if (_fastUntil != null && _clock.elapsed < _fastUntil!) _lastFast = _clock.elapsed;
+    _fastUntil = null;
+  }
+
+  void missed() {
+    const delays = [3, 20, 60, 120, 300];
+    _retryAt = _clock.elapsed + Duration(seconds: delays[_misses]);
+    if (_misses < delays.length - 1) _misses++;
+  }
+}

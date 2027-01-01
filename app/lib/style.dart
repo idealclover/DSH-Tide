@@ -130,7 +130,16 @@ ThemeData theme(Brightness b, {bool highContrast = false}) {
       minTileHeight: 52,
       horizontalTitleGap: 12,
     ),
-    snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+    snackBarTheme: SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      elevation: 2,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      backgroundColor: dark ? const Color(0xffddf2ef) : const Color(0xff16383e),
+      actionTextColor: dark ? ocean : seaFoam,
+      contentTextStyle: type.bodyMedium!.copyWith(
+        color: dark ? const Color(0xff102b33) : Colors.white,
+      ),
+    ),
   );
 }
 
@@ -144,9 +153,24 @@ extension ColorsOf on BuildContext {
   Duration motion([int ms = 210]) => MediaQuery.disableAnimationsOf(this)
       ? Duration.zero
       : Duration(milliseconds: ms);
-  void tell(String msg) => ScaffoldMessenger.of(this)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(msg)));
+  void tell(String msg) {
+    final messenger = ScaffoldMessenger.of(this);
+    // No backlog: acknowledging the latest hint frees the composer immediately.
+    messenger
+      ..removeCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          padding: const EdgeInsets.only(left: 16, right: 2, top: 3, bottom: 3),
+          content: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Text(msg),
+          ),
+          duration: const Duration(seconds: 3),
+          action: SnackBarAction(label: '知道了', onPressed: () {}),
+        ),
+      );
+  }
+
   Future<T?> push<T>(Widget page) =>
       Navigator.of(this).push(MaterialPageRoute<T>(builder: (_) => page));
 }
@@ -318,41 +342,94 @@ class Hint extends StatelessWidget {
   );
 }
 
+enum ProjectPicker { filter, compose, send }
+
 Future<String?> pickProject(
   BuildContext context,
   Desk desk,
   String? current, {
-  bool filter = false,
+  required ProjectPicker mode,
 }) => sheet<String>(
   context,
-  Builder(
-    builder: (ctx) => Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Section(filter ? '筛选工作区' : '新会话工作区'),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(CupertinoIcons.square_grid_2x2),
-          title: Text(filter ? '全部工作区' : '电脑默认目录'),
-          trailing: current == null ? const Icon(Icons.check) : null,
-          onTap: () => Navigator.pop(ctx, ''),
-        ),
-        for (final w in desk.spaces)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(CupertinoIcons.folder),
-            title: Text(w.title.isEmpty ? shortPath(w.path) : w.title),
-            subtitle: Text(
-              w.path,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
+  ListenableBuilder(
+    listenable: desk,
+    builder: (ctx, _) {
+      final filter = mode == ProjectPicker.filter;
+      final send = mode == ProjectPicker.send;
+      final title = switch (mode) {
+        ProjectPicker.filter => '筛选工作区',
+        ProjectPicker.compose => '新会话工作区',
+        ProjectPicker.send => '选择工作区并发送',
+      };
+      void choose(String id) {
+        if (ModalRoute.isCurrentOf(ctx) == true) Navigator.pop(ctx, id);
+      }
+
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Section(title),
+          const SizedBox(height: 8),
+          if (filter)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(CupertinoIcons.square_grid_2x2),
+              title: const Text('全部工作区'),
+              trailing: current == null ? const Icon(Icons.check) : null,
+              onTap: () => choose(''),
             ),
-            trailing: w.workspaceId == current ? const Icon(Icons.check) : null,
-            onTap: () => Navigator.pop(ctx, w.workspaceId),
-          ),
-        if (desk.spaces.isEmpty) const Hint('还没有载入工作区，可以在电脑上的 DSH 添加。'),
-      ],
-    ),
+          if (!desk.online)
+            const Hint('重新连接后会在这里显示工作区。')
+          else if (!desk.workspacesReady)
+            Hint(
+              desk.workspaceProblem ?? '正在同步工作区…',
+              action: desk.workspaceProblem == null ? null : '重试',
+              onTap: () => desk.resume(force: true),
+            )
+          else if (desk.spaces.isEmpty)
+            const Hint('还没有工作区。请在电脑端 DSH 点「添加工作区」，选择一个文件夹。')
+          else ...[
+            if (!filter && desk.projectMissing) const Hint('原工作区已不可用，请重新选择。'),
+            for (final w in desk.spaces)
+              ListTile(
+                key: ValueKey(('workspace', w.workspaceId)),
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(
+                  CupertinoIcons.folder,
+                  size: 20,
+                  color: ctx.c.primary,
+                ),
+                title: Text(
+                  w.title.isEmpty ? shortPath(w.path) : w.title,
+                  style: ctx.t.titleMedium,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: w.path.isEmpty
+                    ? null
+                    : Text(
+                        w.path,
+                        style: ctx.t.bodySmall?.copyWith(
+                          color: ctx.c.onSurfaceVariant,
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                trailing: send
+                    ? Icon(
+                        CupertinoIcons.arrow_up_circle_fill,
+                        color: ctx.c.primary,
+                        semanticLabel: '发送到此工作区',
+                      )
+                    : w.workspaceId == current
+                    ? Icon(Icons.check, color: ctx.c.primary)
+                    : null,
+                onTap: () => choose(w.workspaceId),
+              ),
+          ],
+        ],
+      );
+    },
   ),
 );
 

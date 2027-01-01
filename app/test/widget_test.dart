@@ -276,7 +276,7 @@ void main() {
   testWidgets('workspace + agent selection → send', (tester) async {
     final d = await open(tester);
     expect(find.byType(FloatingActionButton), findsNothing);
-    await tester.tap(find.text('默认目录'));
+    await tester.tap(find.text('选择工作区'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Garden').last);
     await tester.pumpAndSettle();
@@ -318,6 +318,12 @@ void main() {
     expect(d.newModel?.name, 'GPT-5.4 mini');
     await tester.tap(find.byTooltip('发送'));
     await tester.pumpAndSettle();
+    expect(find.text('选择工作区并发送'), findsOneWidget);
+    expect(d.topics, hasLength(count));
+    await tester.tap(find.byKey(const ValueKey(('workspace', '1'))));
+    await tester.pumpAndSettle();
+    expect(d.topics, hasLength(count + 1));
+    expect(d.topics.first.folder, 'Garden');
     expect(d.topics.first.agent, 'codex');
     expect(d.sessionModels[d.topics.first.id]?.name, 'GPT-5.4 mini');
     expect(find.textContaining('这是 Codex · GPT-5.4 mini'), findsOneWidget);

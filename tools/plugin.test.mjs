@@ -194,6 +194,9 @@ test('only engine-bound fingerprints are exposed, with strict owner isolation', 
 
 import {
   catalogRows,
+  nativePreferences,
+  desktopSelection,
+  quotaWindows,
   summaries,
   pageOf,
   pageInput,
@@ -302,6 +305,46 @@ test('a visible owner beyond page 1 folds only linked copies', () => {
     'codex:linked',
   ])
 })
+test('reasoning choices respect disabled variants and reject non-token fields', () => {
+  const row = { id: 'main', name: 'Main', reasoningEfforts: [
+    { id: 'low', name: 'Low', description: 'private' },
+    { id: 'medium' }, { id: 'low', name: 'duplicate' },
+    { id: 'high' }, { id: '@native' }, { id: 'low plan' }, {id: 'a\nb'}
+  ], defaultReasoningEffort: 'medium',
+  reasoningModelAliases: [{ id: 'm-high', effort: 'high' }] }
+  const [value] = catalogRows([row], { 'm-high': false })
+  assert.deepEqual(value, {id:'main', name:'Main', reasoningEfforts:[
+    { id:'low', name:'Low' }, { id:'medium', name:'medium' }
+  ], defaultReasoningEffort:'medium'})
+  assert.equal(catalogRows([{...row, defaultReasoningEffort:'bogus'}])[0].defaultReasoningEffort, undefined)
+})
+test('Tide reveals only supported saved levels for requested desktop models', () => {
+  const prefs = {
+    modelEfforts: {'codex/one':'max','codex/two':'invalid','codex/three':'low',
+      'dsh/vega/model':'off','dsh/model':'high','dsh/never/shown':'secret','dsh/p/bad':'a b'},
+    modelAvailability:{dsh:{hidden:false}},
+    private:'not-returned'
+  }
+  const rows = ['one','two'].map(id=>({id, reasoningEfforts:[{id:'low'},{id:'max'}]}))
+  const result=catalogRows(rows,undefined,'codex',prefs)
+  assert.equal(result[0].rememberedEffort,'max')
+  assert.equal(Object.hasOwn(result[1],'rememberedEffort'),false)
+  assert.doesNotMatch(JSON.stringify(result),/secret|not-returned|never|three|invalid/)
+  const request={engine:'dsh',refresh:false,native:[
+    {id:'model',provider:'vega'}, {id:'model',provider:'other'},
+    {id:'hidden',provider:'p'}, {id:'bad',provider:'p'}]}
+  assert.deepEqual(nativePreferences(prefs,request),{efforts:['off','high',null,null]})
+  assert.throws(()=>nativePreferences(prefs,{...request,native:new Array(257).fill(request.native[0])}))
+  assert.throws(()=>nativePreferences(prefs,{...request,native:[{id:'bad',provider:''}]}))
+})
+test('desktop preview is opt-in to remembered selection, provider aware and minimal', () => {
+  const lastSelection={harness:'codex',mode:'plan',model:'main',effort:'max',other:'hidden'}
+  assert.deepEqual(desktopSelection({lastSelection},['codex']),{engine:'codex',id:'main',effort:'max'})
+  assert.equal(desktopSelection({lastSelection, rememberSelection:false},['codex']),undefined)
+  assert.equal(desktopSelection({lastSelection},['antigravity']),undefined)
+  assert.equal(desktopSelection({lastSelection,modelAvailability:{codex:{main:false}}},['codex']),undefined)
+  assert.deepEqual(desktopSelection({lastSelection:{harness:'dsh'}},[],()=>({provider:'p',model:'main',reasoningEffort:'off',key:'secret'})), {engine:'dsh',id:'main',provider:'p',effort:'off'})
+})
 test('catalog only returns IDs and names and excludes reserved syntax', () => {
   assert.deepEqual(
     catalogRows([
@@ -377,20 +420,44 @@ test('favorites preserve provider boundaries, no settings leak', () => {
     { engine: 'codex', id: 'ok', name: 'Good' },
   ])
 })
+test('quota default pools are bounded, sanitized and ignore expired windows', () => {
+  const quota = {status:'ready', credits:{balance:8}, windows:[
+    {usedPercent:32, minutes:300, resetsAt:200, account:'secret'},
+    {usedPercent:97, label:'secret', minutes:10080},
+    {usedPercent:13, resetsAt:50},
+    {usedPercent:0, unlimited:true},
+    {usedPercent:null},
+  ]}
+  assert.deepEqual(quotaWindows(quota,'codex',100), [
+    {remaining:68, minutes:300, resetsAt:200},
+    {remaining:3, secondary:true, minutes:10080},
+  ])
+  assert.deepEqual(quotaWindows({status:'not-loaded'},'codex'), [])
+  assert.equal(quotaWindows({status:'ready',windows:Array(50).fill({usedPercent:75})},'codex').length,12)
+})
+
 test('remote pins outside page one respect session access and do not alter pagination', () => {
   const rows = summaries(Array.from({ length: 105 }, (_, i) => fixture(i)))
   const pins = ['s00001', 's00099', 's00100', 's00098', 's00090', 's00088', 's00070', 's00080', 's00081']
   const context = { ...scope, pins, allowed: (id) => id !== 's00099', archive: new Set(['s00100']) }
   const result = pageOf(rows, basic, context)
   assert.equal(result.items.length, 30)
+  const ids = (page) => page.suggestions.map((x) => typeof x === 'string' ? x : x.sessionId)
+  for (const tab of ['unread','running']) {
+    const filtered = pageOf(rows, {...basic,tab},context)
+    assert.deepEqual(ids(filtered), ids(result))
+    assert.equal(filtered.suggestions.length, 16)
+    assert.ok(filtered.suggestions.every((ref) => typeof ref !== 'string' || filtered.items.some((i) => ref === i.sessionId)))
+    assert.doesNotMatch(JSON.stringify(filtered.suggestions), /privateValue|secret|s00099|s00100/)
+  }
   assert.deepEqual(
-    result.pinned.map((x) => x.sessionId),
+    result.suggestions.slice(12).map((x) => x.sessionId),
     ['s00098', 's00090', 's00088', 's00070'],
   )
-  assert.equal(pageOf(rows, { ...basic, cursor: result.next }, context).pinned, undefined)
-  assert.deepEqual(pageOf(rows, { ...basic, query: '文章 9' }, context).pinned, [])
+  assert.equal(pageOf(rows, { ...basic, cursor: result.next }, context).suggestions, undefined)
+  assert.deepEqual(pageOf(rows, { ...basic, query: '文章 9' }, context).suggestions, [])
   assert.deepEqual(
-    pageOf(rows, { ...basic, engine: 'dsh' }, context).pinned.map((x) => x.sessionId),
+    pageOf(rows, { ...basic, engine: 'dsh' }, context).suggestions.slice(12).map((x) => x.sessionId),
     ['s00081'],
   )
 })
@@ -419,7 +486,7 @@ test('existing grants are extended explicitly and can be revoked without expandi
   assert.equal(stale.current(), undefined)
 })
 
-function uploaded(t, body, { corrupt = false } = {}) {
+function uploaded(t, body, { corrupt = false, method = 'page' } = {}) {
   const request = {sessionId:'example',seq:18,index:0,attachmentId:'fixture',offset:0}
   const reader = attachmentReader()
   t.after(reader.dispose)
@@ -427,7 +494,7 @@ function uploaded(t, body, { corrupt = false } = {}) {
   const ref = {attachmentId:'fixture',name:'照片.jpg',bytes:body.length}
   const ctx={
     remoteAccess:{allows:({kind,id})=>allowed && id==='example' && kind==='session'},
-    sessionController:{page: async request=>{
+    sessionController:{[method]: async request=>{
       assert.deepEqual(request.address, {kind:'session',sessionId:'example'})
       assert.equal(request.maxMessages,1)
       return {records:[{type:'event',event:{type:'user/message',seq:18,data:{source:{kind:'user'},content:[
@@ -452,6 +519,14 @@ function uploaded(t, body, { corrupt = false } = {}) {
     opened:()=>opened, closed:()=>closed,
   }
 }
+
+test('DSH 0.4 resolves the attachment from sessionController.events at the requested cut', async t => {
+  const source = uploaded(t, Buffer.from('demo'), { method: 'events' })
+  const result = await source.read({})
+  assert.equal(result.eof, true)
+  assert.equal(Buffer.from(result.data, 'base64').toString(), 'demo')
+  assert.equal(source.opened(), 1)
+})
 
 test('attachment is bound to an allowed user event, never an arbitrary file path',async t=>{
   const f=uploaded(t, Buffer.from('secret'))
@@ -497,4 +572,18 @@ test('attachment streams are bounded, checked to EOF and close on revocation or 
   }
   const bad=uploaded(t, Buffer.alloc(88), {corrupt:true})
   assert.deepEqual(await bad.read(),{error:'changed'})
+})
+
+test('0.4 workspace names fall back to the main directory without losing session membership', async () => {
+  const { mobileWorkspaces } = await import('../plugin/mobile.js')
+  const old = { id: 'old', sessionIds: ['a'], path: '/legacy' }
+  const spaces = mobileWorkspaces({
+    list: () => [old, { id: 'b', defaultEnvironmentId: 'env', sessionIds: ['b1'] },
+      { id: 'c', defaultEnvironmentId: 'gone', sessionIds: ['c1'] }],
+    environments: { mainDirectory(id) { if (id !== 'env') throw Error('missing'); return '/modern' } },
+  })
+  assert.equal(spaces[0].path, '/legacy')
+  assert.equal(spaces[1].path, '/modern')
+  assert.deepEqual(spaces[2].sessionIds, ['c1'])
+  assert.equal(spaces[2].path, undefined)
 })

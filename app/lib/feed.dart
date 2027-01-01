@@ -86,76 +86,84 @@ class _SessionFeedState extends State<SessionFeed> {
         collapsed &&
         !widget.locked &&
         MediaQuery.viewInsetsOf(context).bottom == 0;
-    return Column(
-      children: [
-        Expanded(
-          child: TideRefresh(
-            onRefresh: widget.refresh,
-            child: NotificationListener<ScrollUpdateNotification>(
-              onNotification: moved,
-              child: CustomScrollView(
-                key: const ValueKey('session-scroll'),
-                controller: scroll,
-                keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.onDrag,
-                physics: const ClampingScrollPhysics(
-                  parent: AlwaysScrollableScrollPhysics(),
-                ),
-                slivers: [
-                  widget.appBar,
-                  SliverToBoxAdapter(child: widget.intro),
-                  PinnedHeaderSliver(
-                    child: ColoredBox(
-                      color: context.c.surface,
-                      child: widget.tabs(top),
+    return LayoutBuilder(
+      builder: (ctx, bounds) => Column(
+        children: [
+          Expanded(
+            child: TideRefresh(
+              onRefresh: widget.refresh,
+              child: NotificationListener<ScrollUpdateNotification>(
+                onNotification: moved,
+                child: CustomScrollView(
+                  key: const ValueKey('session-scroll'),
+                  controller: scroll,
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  physics: const ClampingScrollPhysics(
+                    parent: AlwaysScrollableScrollPhysics(),
+                  ),
+                  slivers: [
+                    widget.appBar,
+                    SliverToBoxAdapter(child: widget.intro),
+                    PinnedHeaderSliver(
+                      child: ColoredBox(
+                        color: context.c.surface,
+                        child: widget.tabs(top),
+                      ),
                     ),
-                  ),
-                  if (widget.rail != null)
-                    SliverToBoxAdapter(child: widget.rail),
-                  SliverLayoutBuilder(
-                    builder: (_, constraints) {
-                      beforeRows = constraints.precedingScrollExtent;
-                      return SliverList.separated(
-                        itemCount: widget.rowCount,
-                        itemBuilder: widget.builder,
-                        separatorBuilder: (_, i) =>
-                            const Divider(indent: 60, endIndent: 16),
-                      );
-                    },
-                  ),
-                  SliverLayoutBuilder(
-                    builder: (_, constraints) {
-                      // A short viewport of results should still reach the tabs,
-                      // even when hiding the composer increases the available space.
-                      final rows =
-                          constraints.precedingScrollExtent - beforeRows;
-                      final room =
-                          constraints.viewportMainAxisExtent - rows - 46;
-                      final extra = widget.rowCount >= 5
-                          ? room.clamp(
-                              12.0,
-                              constraints.viewportMainAxisExtent + 12,
-                            )
-                          : 12.0;
-                      return SliverToBoxAdapter(child: SizedBox(height: extra));
-                    },
-                  ),
-                ],
+                    if (widget.rail != null)
+                      SliverToBoxAdapter(child: widget.rail),
+                    SliverLayoutBuilder(
+                      builder: (_, constraints) {
+                        beforeRows = constraints.precedingScrollExtent;
+                        return SliverList.separated(
+                          itemCount: widget.rowCount,
+                          itemBuilder: widget.builder,
+                          separatorBuilder: (_, i) =>
+                              const Divider(indent: 60, endIndent: 16),
+                        );
+                      },
+                    ),
+                    SliverLayoutBuilder(
+                      builder: (_, constraints) {
+                        // A short viewport of results should still reach the tabs,
+                        // even when hiding the composer increases the available space.
+                        final rows =
+                            constraints.precedingScrollExtent - beforeRows;
+                        final room =
+                            constraints.viewportMainAxisExtent - rows - 46;
+                        final extra = widget.rowCount >= 5
+                            ? room.clamp(
+                                12.0,
+                                constraints.viewportMainAxisExtent + 12,
+                              )
+                            : 12.0;
+                        return SliverToBoxAdapter(
+                          child: SizedBox(height: extra),
+                        );
+                      },
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
-        ),
-        if (widget.composer != null)
-          motionSize(
-            context,
-            milliseconds: 170,
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.bottomCenter,
-            child: compact
-                ? const SizedBox(width: double.infinity)
-                : widget.composer!,
-          ),
-      ],
+          if (widget.composer != null)
+            // AnimatedSize can still be interpolating from the pre-IME height.
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: bounds.maxHeight),
+              child: motionSize(
+                context,
+                milliseconds: 170,
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.bottomCenter,
+                child: compact
+                    ? const SizedBox(width: double.infinity)
+                    : widget.composer!,
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

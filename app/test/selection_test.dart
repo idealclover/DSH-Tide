@@ -130,24 +130,68 @@ void main() {
       expect(tester.widget<Chat>(find.byType(Chat)).initial, isNot('garden'));
     },
   );
-  testWidgets('inbox tabs suggest only sessions in the active scope', (
+  testWidgets('inbox tabs leave the card and manual rotation intact', (
     tester,
   ) async {
-    final d = await home(tester);
+    await home(tester);
     final title = find.byKey(const ValueKey('next-title'));
+    final pin = tester.widget<Text>(title).data;
     await tap(tester, find.text('未读 2'));
-    final unread = tester.widget<Text>(title).data;
-    expect(
-      d.topics.where((t) => d.state(t.id).unread).map((t) => t.title),
-      contains(unread),
-    );
+    expect(tester.widget<Text>(title).data, pin);
+    await tap(tester, find.byTooltip('换一条建议'));
+    final choice = tester.widget<Text>(title).data;
+    expect(choice, isNot(pin));
     await tap(tester, find.text('进行中'));
-    expect(tester.widget<Text>(title).data, '检查深色模式下的对比度');
+    expect(tester.widget<Text>(title).data, choice);
+    await tap(tester, find.text('最近'));
+    expect(tester.widget<Text>(title).data, choice);
     await tap(tester, find.text('全部工作区'));
     await tap(tester, find.text('随笔').last);
-    expect(title, findsNothing);
+    expect(tester.widget<Text>(title).data, '周末的松阳骑行路线');
     expect(find.text('相册首页用哪种布局？'), findsOneWidget);
   });
+
+  test('several pinned sessions cannot block activity and recent visits', () {
+    final d = SampleDesk();
+    d.pinned.addAll(['ios', 'align', 'cloud', 'note', 'cloud-notes']);
+    d.visited('sound');
+    final choices = nextSteps(d, d.topics);
+    expect(choices.first.topic.id, 'sound');
+    expect(choices.any((s) => s.reason == '已置顶'), isTrue);
+    expect(choices.any((s) => s.reason == '最近活跃'), isTrue);
+    expect(choices, hasLength(5));
+  });
+
+  testWidgets(
+    'model sheet stays put and quota opens without selecting a model',
+    (tester) async {
+      final d = await home(tester, narrow: true);
+      await tap(tester, picker);
+      final header = find.text('选择 Agent 和模型');
+      final start = tester.getTopLeft(header);
+      final baseline = tester.getTopLeft(find.text('默认模型')).dy;
+      for (final name in ['收藏', 'Codex', 'DeepSeek Harness', 'Codex']) {
+        final chip = find.widgetWithText(ChoiceChip, name);
+        await tester.ensureVisible(chip);
+        await tester.tap(chip);
+        await tester.pump();
+        expect(tester.getTopLeft(header), start);
+        await tester.pumpAndSettle();
+        expect(tester.getTopLeft(header), start);
+        if (name != '收藏') {
+          expect(tester.getTopLeft(find.text('默认模型')).dy, baseline);
+        }
+      }
+      await tap(tester, find.text('余 68%'));
+      expect(find.text('5 小时'), findsOneWidget);
+      expect(find.text('7 天'), findsOneWidget);
+      expect(d.newAgent, isNull);
+      expect(tester.getTopLeft(header), start);
+      await tap(tester, find.text('默认模型'));
+      expect(d.newAgent, 'codex');
+      expect(d.newModel, isNull);
+    },
+  );
   testWidgets('a long agent label never hides the new session workspace', (
     tester,
   ) async {

@@ -26,16 +26,20 @@ import 'session_api.dart';
 
 /// One regular file as the Host sees it (`workspaceFiles/stat`).
 class DshFileStat {
-  const DshFileStat({required this.absolutePath, required this.version, this.bytes});
+  const DshFileStat({required this.absolutePath, required this.version, this.bytes, this.location});
 
-  factory DshFileStat.fromJson(Object? json) {
+  factory DshFileStat.fromJson(Object? json, {Map<String, String>? location}) {
     final map = asMapOrEmpty(json);
     return DshFileStat(
       absolutePath: asString(map['absolutePath']) ?? '',
       version: asString(map['version']) ?? '',
       bytes: asInt(map['bytes']),
+      location: location,
     );
   }
+
+  /// 0.4 direct Hosts require the same execution host and path for all windows.
+  final Map<String, String>? location;
 
   /// Symlinks resolved, in the Host's execution world.
   final String absolutePath;
@@ -63,12 +67,44 @@ abstract interface class WorkspaceDownloadCarrier implements DshCarrier {
   });
 }
 
+final _locationRequired = Expando<bool>();
+
 extension DshFilesApi on DshClient {
   /// `workspaceFiles/stat`: [path] absolute or relative to the Session's
-  /// working directory; files outside the workspace are allowed.
+  /// working directory. The Host decides which roots and execution hosts are accessible.
   Future<DshFileStat> statFile(String sessionId, String path) async {
-    final value = await rpc.call('workspaceFiles/stat', {'workspaceFileScopeId': sessionId, 'path': path});
-    return DshFileStat.fromJson(value);
+    // Remote performs its own scope check and adapts path to location. Never
+    // reinterpret a permission or missing-file error as a protocol mismatch.
+    const endpoint = 'workspaceFiles/stat';
+    if (_locationRequired[this] != true) {
+      try {
+        return DshFileStat.fromJson(await rpc.call(endpoint, {'workspaceFileScopeId': sessionId, 'path': path}));
+      } on DshRemoteException catch (e) {
+        if (carrier is! DshHttpCarrier || e.code != 'gateway/arguments-invalid' || !e.message.contains('"location"')) {
+          rethrow;
+        }
+        _locationRequired[this] = true;
+      }
+    }
+    final values = (await projections(sessionId))?.values;
+    final host = asMapOrEmpty(values?['workingDirectoryHost']);
+    final hostId = asString(host['id']);
+    if (values?['workingDirectoryHost'] != null && (hostId == null || hostId.isEmpty)) {
+      throw const DshProtocolException('Missing workspace execution host');
+    }
+    final cwd = hostId == null ? asString(values?['workingDirectory']) : asString(host['cwd']);
+    final absolute = RegExp(r'^(?:/|[A-Za-z]:[\\/]|\\\\)');
+    if (!absolute.hasMatch(path) && (cwd == null || !absolute.hasMatch(cwd))) {
+      throw const DshProtocolException('No absolute session directory for this file');
+    }
+    final separator = cwd != null && cwd.contains(r'\') && !cwd.startsWith('/') ? r'\' : '/';
+    final joiner = cwd?.endsWith(separator) == true ? '' : separator;
+    final location = {
+      'path': absolute.hasMatch(path) ? path : '$cwd$joiner$path',
+      'hostId': ?hostId,
+    };
+    final value = await rpc.call(endpoint, {'workspaceFileScopeId': sessionId, 'location': location});
+    return DshFileStat.fromJson(value, location: Map.unmodifiable(location));
   }
 
   /// Whether [url] is served by this client's own engine, over HTTP.
@@ -104,11 +140,13 @@ extension DshFilesApi on DshClient {
   Future<int> readFile(
     String sessionId,
     String path, {
+    // A fresh stat from the same session/path used to check a local copy.
+    DshFileStat? initialStat,
     required FutureOr<void> Function(Uint8List chunk) onChunk,
     void Function(int received, int? total)? onProgress,
     int? maxBytes,
   }) async {
-    final stat = await statFile(sessionId, path);
+    final stat = initialStat ?? await statFile(sessionId, path);
     final total = stat.bytes;
     if (maxBytes != null && total != null && total > maxBytes) {
       throw DshRemoteException('workspace-file/too-large', '"$path" is $total bytes (limit $maxBytes)', {
@@ -156,12 +194,13 @@ extension DshFilesApi on DshClient {
         maxBytes,
         total,
         stat.version.isEmpty ? null : stat.version,
+        stat.location,
       );
     } on DshProtocolException {
       // An HTTP answer this client cannot decode: the plain file route, if
       // nothing has been handed out yet.
       final carrier = this.carrier;
-      if (carrier is! DshHttpCarrier || delivered > 0) rethrow;
+      if (carrier is! DshHttpCarrier || delivered > 0 || stat.location != null) rethrow;
       final bytes = await _readWhole(carrier, stat.absolutePath.isEmpty ? path : stat.absolutePath, path, maxBytes);
       await onChunk(bytes);
       onProgress?.call(bytes.length, total ?? bytes.length);
@@ -200,13 +239,14 @@ extension DshFilesApi on DshClient {
     int? maxBytes,
     int? total,
     String? expectedVersion,
+    Map<String, String>? location,
   ) async {
     var offset = 0;
     while (true) {
       final value = asMapOrEmpty(
         await rpc.call('workspaceFiles/readBytes', {
           'workspaceFileScopeId': sessionId,
-          'path': path,
+          if (location != null) 'location': location else 'path': path,
           'options': {
             'range': {'offset': offset, 'length': fileWindowBytes},
           },

@@ -992,8 +992,21 @@ class FakeHostConnection {
   bool ready = false;
   int eventsGeneration = 0;
 
+  // An in-band upgrade replaces the data path only, never the Noise session.
+  void Function(int, Uint8List)? upgradedSend;
+
+  Future<void> receiveUpgraded(int counter, Uint8List bytes) async {
+    if (counter != noise.receivingCounter) throw StateError('direct counter mismatch');
+    final plain = incoming.decode(noise.decrypt(bytes));
+    if (plain != null) await host._onMessage(this, RemoteMessage.decode(plain));
+  }
+
   void send(RemoteMessage message) {
     for (final fragment in outgoing.encode(message.encode())) {
+      if (upgradedSend case final write?) {
+        write(noise.sendingCounter, noise.encrypt(fragment));
+        continue;
+      }
       if (viaRtc) {
         rtcOut.encode(noise.encrypt(fragment)).forEach(rtc!.send);
         continue;
@@ -1087,6 +1100,7 @@ class FakeRemoteHost {
   bool? describeHasDsh;
   String? describeGatewayId;
   Map<String, Object?> Function(int seq)? readyFrame;
+  bool holdNextReady = false;
 
   /// Unary handlers by endpoint; default: `gateway/not-found`.
   final Map<String, Map<String, Object?> Function(Map<String, Object?> args)> handlers = {};
@@ -1128,6 +1142,7 @@ class FakeRemoteHost {
   /// Simulates a Host whose plugin predates `harness.transport.describe`.
   bool describeUnsupported = false;
   bool stallDescribe = false;
+  Future<Object?> Function(FakeHostConnection, String, JsonMap)? upgrade;
 
   final Map<String, FakeHostStream> eventStreams = {};
   int _clientIds = 0;
@@ -1349,12 +1364,12 @@ class FakeRemoteHost {
           case 'relay':
             unawaited(_receiveRelay(connection, frame.payload));
           case 'relay.detach':
-            connections.remove(connection.connectionId);
+            if (connection.upgradedSend == null) connections.remove(connection.connectionId);
             unawaited(ws.close());
         }
       },
       onDone: () {
-        if (connections[connection.connectionId] == connection) connections.remove(connection.connectionId);
+        if (connection.upgradedSend == null && connections[connection.connectionId] == connection) connections.remove(connection.connectionId);
       },
     );
     ws.add(
@@ -1390,6 +1405,11 @@ class FakeRemoteHost {
     void reject(String code, String text) => connection.send(
       RemoteMessage('rpc.error', {'requestId': message.id, 'code': code, 'message': text, 'retryable': false}),
     );
+    if (method.startsWith('remote.transport.upgrade.') && upgrade != null) {
+      final response = await upgrade!(connection, method.split('.').last, params);
+      if (response != null) respond(response);
+      return;
+    }
     switch (method) {
       case 'harness.transport.describe':
         if (stallDescribe) return;
@@ -1461,6 +1481,10 @@ class FakeRemoteHost {
         respond({'opened': true, 'streamId': streamId});
         if (endpoint == r'$events') {
           eventStreams[connection.connectionId] = stream;
+          if (holdNextReady) {
+            holdNextReady = false;
+            return;
+          }
           final seq = ++_clientIds;
           stream.push(
             readyFrame?.call(seq) ??

@@ -380,7 +380,7 @@ window.__ModuleLoader__.load({
                           ? '已授权。当前窗口处于只读状态，请在主机上管理权限。'
                           : state.access === 'manual'
                             ? '请在 Remote 的插件权限里核对 dsh-tide 的会话、模型和附件权限。'
-                            : '允许已连接的 Remote 设备分页读取会话、置顶和可用模型与收藏，并下载可访问会话中的上传文件。',
+                            : '允许已连接的 Remote 设备分页读取会话、置顶、可用模型及思考强度、剩余额度与收藏，并下载可访问会话中的上传文件。',
                     ),
                   )
                 : null,
@@ -445,7 +445,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: line },
-          h('strong', null, '获取潮信 0.6.0'),
+          h('strong', null, '获取潮信 0.10.1'),
           plain(
             '先将安装包下载到电脑，再用文件传输发到自己的 Android 手机。iPhone 需用 Xcode 签名安装。',
           ),

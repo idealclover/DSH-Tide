@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -17,6 +18,7 @@ class DraftFile {
   final String name;
   final int length;
   final String? mediaType;
+  bool get inlinePhoto => mediaType != null && length <= 20 * 1024 * 1024;
 
   static Future<DraftFile> inspect(File copy, String title) async {
     final handle = await copy.open();
@@ -62,18 +64,83 @@ class DraftFile {
   }
 }
 
+/// Bound inline images before loading a single file. Include escaped text,
+/// space for the RPC envelope and per-file metadata. Remote is authoritative.
+class PhotoBudget {
+  const PhotoBudget(this.images, this.bytes, this.limit, this.canStage);
+  final int images, bytes, limit;
+  final bool canStage;
+  bool get overLimit => images > 0 && bytes > limit;
+  // Base64, JSON, and transport buffers may coexist in memory.
+  bool get needsChoice => overLimit || images > 1 && bytes > 32 * 1024 * 1024;
+
+  static PhotoBudget estimate(
+    r.DshClient? client,
+    String text,
+    List<DraftFile> files, {
+    int? limit,
+  }) {
+    final tunnel = client?.remoteCarrier;
+    final ceiling =
+        limit ??
+        (tunnel?.session?.supportsTransfer == false
+            ? r.directRemoteCallBytes
+            : r.maxRemoteTransferBytes);
+    int bytes = 4096, images = 0;
+    bool canStage = true;
+    for (final file in files) {
+      bytes += 256 + utf8.encode(jsonEncode(file.name)).length;
+      if (!file.inlinePhoto) continue;
+      images++;
+      final encoded = ((file.length + 2) ~/ 3) * 4;
+      bytes += encoded;
+      if (tunnel != null &&
+          !tunnel.supportsWorkspaceUpload &&
+          !tunnel.canSendInlineFile({
+            'agentId': '',
+            'request': {'name': file.name, 'data': ''},
+          }, encoded)) {
+        canStage = false;
+      }
+    }
+    if (images > 0) bytes += utf8.encode(jsonEncode(text)).length;
+    return PhotoBudget(images, bytes, ceiling, canStage);
+  }
+}
+
+class OutgoingDraft {
+  const OutgoingDraft(this.text, this.files);
+  final String text;
+  final List<DraftFile> files;
+
+  void release() {
+    for (final file in files) {
+      unawaited(file.release());
+    }
+  }
+}
+
 typedef UploadStatus = void Function(String? label);
 
 /// Stage regular files in their target session. Only retry an image as a
 /// document on an explicit pre-admission refusal from a text-only model.
-Future<void> sendWithFiles(
+Future<String> sendWithFiles(
   r.DshClient client,
   String id,
   String text,
   List<DraftFile> files, {
   required Future<void> Function() validate,
   required UploadStatus progress,
+  r.PromptMode mode = r.PromptMode.queue,
+  bool photosAsFiles = false,
 }) async {
+  final budget = PhotoBudget.estimate(client, text, files);
+  if (!photosAsFiles && budget.overLimit) {
+    throw const Issue('图片总量超过连接上限，请分批发送或改作文件。');
+  }
+  if (photosAsFiles && !budget.canStage) {
+    throw const Issue('当前连接无法上传这些文件，请分批发送。');
+  }
   final generation = client.mux.generation;
   void current() {
     if (!identical(client.mux.generation, generation) ||
@@ -138,12 +205,12 @@ Future<void> sendWithFiles(
     }
   }
 
-  Future<void> submit() async {
+  Future<String> submit() async {
     current();
     await validate();
     current();
     progress('正在发送');
-    await client.prompt(
+    return client.prompt(
       id,
       [
         if (text.isNotEmpty) text,
@@ -152,13 +219,14 @@ Future<void> sendWithFiles(
       ].join('\n\n'),
       images: photos,
       fileReceiptIds: receipts,
+      mode: mode,
     );
   }
 
   for (final (i, f) in files.indexed) {
     current();
     progress('正在准备附件 ${i + 1}/${files.length}');
-    if (f.mediaType != null && f.length <= 20 * 1024 * 1024) {
+    if (!photosAsFiles && f.inlinePhoto) {
       final encoded = await _encodePhoto(await f.bytes());
       photos.add(
         r.PromptImage(
@@ -173,7 +241,7 @@ Future<void> sendWithFiles(
     }
   }
   try {
-    await submit();
+    return await submit();
   } on r.DshRemoteException catch (e) {
     if (inline.isEmpty ||
         e.details['reason'] != 'MODEL_DOES_NOT_SUPPORT_IMAGES' ||
@@ -185,6 +253,6 @@ Future<void> sendWithFiles(
     for (final file in inline) {
       await stage(file);
     }
-    await submit();
+    return await submit();
   }
 }

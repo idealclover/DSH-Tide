@@ -37,7 +37,7 @@ class _UploadTransport extends FixtureCarrier {
     }
     if (endpoint == 'session/prompt') {
       prompts.add((params['request'] as Map)['content'] as List);
-      if (prompts.length == 1) {
+      if (prompts.length == 1 && prompts.last.last['type'] == 'image') {
         if (!refuse) throw const r.DshTransportException('reply lost');
         return const r.RpcError(
           r.DshRemoteException('bad-image', 'model declined', {
@@ -52,6 +52,84 @@ class _UploadTransport extends FixtureCarrier {
 }
 
 void main() {
+  test(
+    'preflight includes Base64 padding and escaped text without reading files',
+    () async {
+      final files = List.generate(
+        11,
+        (i) => DraftFile(
+          File('not-opened-$i'),
+          '图片$i.png',
+          20 * 1024 * 1024,
+          'image/png',
+        ),
+      );
+      final budget = PhotoBudget.estimate(null, '内容', files);
+      expect(budget.overLimit, isTrue);
+      expect(budget.bytes, greaterThan(307582308));
+      final size = PhotoBudget.estimate(
+        null,
+        '内容',
+        files.take(1).toList(),
+      ).bytes;
+      expect(
+        PhotoBudget.estimate(
+          null,
+          '内容',
+          files.take(1).toList(),
+          limit: size,
+        ).overLimit,
+        isFalse,
+      );
+      expect(
+        PhotoBudget.estimate(
+          null,
+          '内容',
+          files.take(1).toList(),
+          limit: size - 1,
+        ).overLimit,
+        isTrue,
+      );
+      final carrier = _UploadTransport(false);
+      final client = await r.DshClient.connectCarrier(carrier);
+      final d = Desk('test', client: client);
+      addTearDown(() async {
+        d.dispose();
+        await client.close();
+      });
+      d.attach('a', files);
+      await expectLater(
+        d.send('a', '内容', null, existing: true),
+        throwsA(
+          isA<Issue>().having((e) => e.message, 'reason', contains('图片总量')),
+        ),
+      );
+      expect(carrier.prompts, isEmpty);
+      expect(d.filesFor('a'), files);
+      expect(d.drafts['a'], '内容');
+    },
+  );
+  test(
+    'explicit file mode stages the original photo instead of embedding it',
+    () async {
+      final carrier = _UploadTransport(true);
+      final client = await r.DshClient.connectCarrier(carrier);
+      final d = Desk('test', client: client);
+      addTearDown(() async {
+        d.dispose();
+        await client.close();
+      });
+      final f = await DraftFile.inspect(File('assets/author.png'), 'photo.png');
+      d.attach('a', [f]);
+      // A staged file is already accepted by a text-only host.
+      await d.send('a', '查看', null, existing: true, photosAsFiles: true);
+      expect(carrier.prompts.single.last, {
+        'type': 'file',
+        'receiptId': 'staged',
+      });
+      expect(d.filesFor('a'), isEmpty);
+    },
+  );
   for (final refuse in [true, false]) {
     test(
       refuse
@@ -296,14 +374,17 @@ void main() {
     (tester) async {
       final d = SampleDesk()
         ..problem = '无法同步工作区，请下拉刷新。'
-        ..online = false;
+        ..online = false
+        ..setForeground(false)
+        ..setForeground(true);
       await tester.pumpWidget(TideApp(start: Home(desk: d)));
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.text('重试'), findsNothing);
       expect(find.textContaining('无法同步工作区'), findsNothing);
-      d.prolonged = true;
-      d.emit();
-      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      expect(find.text('正在恢复连接'), findsOneWidget);
+      expect(find.text('重试'), findsNothing);
+      await tester.pump(const Duration(seconds: 9));
       expect(find.byType(ConnectionNotice), findsOneWidget);
       expect(find.text('重试'), findsOneWidget);
       expect(find.text('未读 2'), findsOneWidget);
@@ -311,7 +392,34 @@ void main() {
       d.problem = null;
       d.emit();
       await tester.pumpAndSettle();
-      expect(find.byType(ConnectionNotice), findsNothing);
+      expect(find.text('重试'), findsNothing);
+      expect(find.text('连接用时较长'), findsNothing);
+    },
+  );
+  testWidgets(
+    'a retryable offline report stays quiet, but a terminal login request is actionable immediately',
+    (tester) async {
+      final d = SampleDesk()
+        ..online = false
+        ..link = const r.RemoteConnectionState(
+          r.RemoteConnectionPhase.reconnecting,
+          hostId: 'h',
+          failure: r.RemoteFailure('HOST_OFFLINE', 'offline', retryable: true),
+        );
+      await tester.pumpWidget(TideApp(start: Home(desk: d)));
+      expect(find.text('正在等待电脑上线'), findsNothing);
+      expect(find.text('重试'), findsNothing);
+      d.link = const r.RemoteConnectionState(
+        r.RemoteConnectionPhase.failed,
+        hostId: 'h',
+        failure: r.RemoteFailure('DEVICE_REVOKED', 'revoked', retryable: false),
+      );
+      d.emit();
+      await tester.pump();
+      expect(find.text('需要重新登录 Remote'), findsOneWidget);
+      expect(find.text('设置'), findsOneWidget);
+      expect(find.text('重连中'), findsNothing);
+      expect(find.text('重试'), findsNothing);
     },
   );
   testWidgets('attachment stays beside send in new, active and queued chats', (
@@ -327,8 +435,8 @@ void main() {
       of: find.byTooltip(tooltip),
       matching: find.byType(IconButton),
     );
-    for (final mode in ['new', 'chat', 'running', 'pending']) {
-      final running = mode == 'running';
+    for (final mode in ['new', 'chat', 'running', 'steer', 'pending']) {
+      final running = mode == 'running' || mode == 'steer';
       await tester.pumpWidget(
         TideApp(
           start: Scaffold(
@@ -343,6 +451,7 @@ void main() {
               project: 'Garden',
               running: running,
               stop: running ? () {} : null,
+              steer: mode == 'steer' ? () {} : null,
               pending: mode == 'pending',
             ),
           ),
@@ -350,7 +459,19 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 240));
       final attach = button('添加附件');
-      final send = button(running ? '加入队列' : '发送');
+      final send = running ? find.byTooltip('加入队列') : button('发送');
+      if (running) {
+        expect(
+          find.descendant(of: send, matching: find.text('排队')),
+          findsOneWidget,
+        );
+      }
+      if (mode == 'steer') {
+        expect(
+          tester.getRect(find.byKey(const ValueKey('steer-now'))).right,
+          lessThanOrEqualTo(tester.getRect(attach).left),
+        );
+      }
       final clipRect = tester.getRect(attach);
       final sendRect = tester.getRect(send);
       expect(

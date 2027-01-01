@@ -3,6 +3,58 @@ import 'package:crypto/crypto.dart';
 import 'package:dsh_remote/dsh_remote.dart' as r;
 
 const unresolved = "__pending__";
+
+/// Together finishes its own reply and rejects the next native DSH step.
+/// Keep the actual turn outcome intact. Only the redundant chat row is hidden.
+bool togetherAnswered(r.SessionLogView events, r.TurnEndedEvent end) {
+  if (end.reason.kind != 'blocked' ||
+      end.reason.raw.keys.any((key) => key != 'kind') ||
+      end.turn <= 0) {
+    return false;
+  }
+  // A page can start in the middle of a turn. Never use the currently
+  // selected agent or a reply from an older step to explain this ending.
+  final tail = events.eventsFrom(end.seq - 2).takeWhile((e) => e.seq < end.seq);
+  r.AssistantMessageEvent? reply;
+  r.StepEndedEvent? closedStep;
+  for (final e in tail) {
+    if (e is r.AssistantMessageEvent) reply = e;
+    if (e is r.StepEndedEvent && e.seq == end.seq - 1) closedStep = e;
+  }
+  if (reply == null ||
+      reply.turn != end.turn ||
+      reply.interrupted ||
+      reply.seq != end.seq - (closedStep == null ? 1 : 2) ||
+      (closedStep != null &&
+          (closedStep.turn != end.turn || closedStep.step != reply.step))) {
+    return false;
+  }
+  final message = reply.message;
+  final source = message.source;
+  final provider = source.provider;
+  if (message.role != r.MessageRole.assistant ||
+      source.kind != 'model' ||
+      provider == null ||
+      !provider.startsWith('federated/') ||
+      message.isError ||
+      message.parts.any((part) => part is r.ToolCallPart) ||
+      message.text.trim().isEmpty) {
+    return false;
+  }
+  final harness = provider.substring('federated/'.length);
+  if (harness.isEmpty || harness == 'dsh' || harness.contains('/')) {
+    return false;
+  }
+  // Remote strips replayState in compact snapshots and history pages. In
+  // those frames require the complete reply → step/end → turn/end sequence.
+  if (!source.raw.containsKey('replayState')) return closedStep != null;
+  final replay = source.raw['replayState'];
+  return replay is Map &&
+      replay['schema'] == 'dsh.federated.replay.v1' &&
+      replay['harness'] == harness &&
+      replay['phase'] == 'final';
+}
+
 const agents = <String, String>{
   'dsh': 'DeepSeek Harness',
   'codex': 'Codex',
@@ -35,9 +87,93 @@ class LaunchModel {
     this.name, {
     this.provider,
     this.group,
+    this.efforts = const {},
+    this.defaultEffort,
+    this.rememberedEffort,
+    this.effort,
+    this.resetEffort = false,
   });
   final String engine, id, name;
   final String? provider, group;
+  final Map<String, String> efforts;
+  // Only effort is part of a session receipt. The other fields are picker
+  // preferences and must never be used for the pre-send equality check.
+  final String? defaultEffort, rememberedEffort, effort;
+  // A model tap keeps Together's remembered level. Only an explicit reset
+  // should send @native for the effort.
+  final bool resetEffort;
+
+  static bool validEffort(String id) =>
+      id.length <= 64 && RegExp(r'^[A-Za-z0-9][A-Za-z0-9_.:+-]*$').hasMatch(id);
+  static Map<String, String> _levels(Iterable<(String, String)> source) {
+    final levels = <String, String>{};
+    for (final (key, label) in source) {
+      if (!validEffort(key)) continue;
+      levels.putIfAbsent(
+        key,
+        () =>
+            label.trim().isNotEmpty && label.length <= 64 ? label.trim() : key,
+      );
+      if (levels.length == 16) break;
+    }
+    return Map.unmodifiable(levels);
+  }
+
+  String labelFor(String level) => levelLabel(level, fallback: efforts[level]);
+  static String levelLabel(String level, {String? fallback}) =>
+      switch (level.toLowerCase()) {
+        'off' || 'none' || 'disabled' => '关闭',
+        'on' || 'enabled' => '开启',
+        'minimal' || 'min' => '极低',
+        'low' => '低',
+        'medium' => '中',
+        'high' => '高',
+        'xhigh' || 'extra_high' => '极高',
+        'max' => '最高',
+        'ultra' => 'Ultra',
+        'auto' || 'adaptive' => '自动',
+        _ => fallback ?? level,
+      };
+  String? get effortLabel => effort == null ? null : labelFor(effort!);
+
+  /// Pick an offered level without confusing another session's choice with
+  /// the one actually committed for this conversation.
+  String? preferredEffort(LaunchModel? selection) {
+    if (same(selection)) {
+      if (selection!.resetEffort) return null;
+      if (efforts.containsKey(selection.effort)) return selection.effort;
+    }
+    if (efforts.containsKey(rememberedEffort)) return rememberedEffort;
+    return efforts.containsKey(defaultEffort) ? defaultEffort : null;
+  }
+
+  LaunchModel withMemory(String? saved) => LaunchModel(
+    engine,
+    id,
+    name,
+    provider: provider,
+    group: group,
+    efforts: efforts,
+    defaultEffort: defaultEffort,
+    effort: effort,
+    resetEffort: resetEffort,
+    rememberedEffort: efforts.containsKey(saved) ? saved : null,
+  );
+
+  LaunchModel withEffort(String? level, {bool reset = false}) => LaunchModel(
+    engine,
+    id,
+    name,
+    provider: provider,
+    group: group,
+    efforts: efforts,
+    defaultEffort: defaultEffort,
+    rememberedEffort: rememberedEffort,
+    effort: level,
+    resetEffort: reset && level == null,
+  );
+  // Favorite identity stays independent from the per-session choice.
+
   bool same(LaunchModel? other) =>
       other != null &&
       engine == other.engine &&
@@ -66,6 +202,19 @@ class LaunchModel {
     );
   }
 
+  static LaunchModel? inherited(Object? data) {
+    final model = parse(data);
+    if (model == null ||
+        data is! Map ||
+        model.engine == 'dsh' && model.provider == null) {
+      return null;
+    }
+    final value = data['effort'];
+    return model.withEffort(
+      value is String && validEffort(value) ? value : null,
+    );
+  }
+
   static bool validToken(String id) =>
       id.isNotEmpty &&
       id.length <= 256 &&
@@ -84,6 +233,8 @@ class LaunchModel {
               entry.name.isEmpty ? entry.id : entry.name,
               provider: group.id,
               group: group.name,
+              efforts: _levels(entry.efforts.map((e) => (e.id, e.name))),
+              defaultEffort: entry.defaultEffort,
             ),
   ];
   static List<LaunchModel> external(String engine, Object? data) {
@@ -94,12 +245,25 @@ class LaunchModel {
     for (final row in (data['models'] as List).whereType<Map>()) {
       final id = row['id'], label = row['name'];
       if (id is! String || !validToken(id)) continue;
+      final levels = _levels([
+        if (row['reasoningEfforts'] case final List options)
+          for (final opt in options.whereType<Map>())
+            if (opt['id'] case final String key)
+              (key, opt['name'] is String ? opt['name'] as String : key),
+      ]);
       results.putIfAbsent(
         id,
         () => LaunchModel(
           engine,
           id,
           label is String && label.trim().isNotEmpty ? label.trim() : id,
+          efforts: levels,
+          rememberedEffort: levels.containsKey(row['rememberedEffort'])
+              ? row['rememberedEffort']
+              : null,
+          defaultEffort: levels.containsKey(row['defaultReasoningEffort'])
+              ? row['defaultReasoningEffort']
+              : null,
         ),
       );
     }
@@ -110,8 +274,8 @@ class LaunchModel {
 typedef Call = Future<Object?> Function(String, Map<String, Object?>);
 
 class Routing {
-  const Routing(this.agent, this.available, {this.model});
-  final String? model;
+  const Routing(this.agent, this.available, {this.model, this.effort});
+  final String? model, effort;
   final String agent;
   final List<String> available;
   static Routing? parse(Object? view) {
@@ -132,6 +296,9 @@ class Routing {
         for (final id in agents.keys)
           if (id != 'dsh' && ids.contains(id)) id,
       ],
+      effort: view['selected']['effort'] is String
+          ? view['selected']['effort']
+          : null,
       model: view['selected']['model'] is String
           ? view['selected']['model']
           : null,
@@ -157,7 +324,16 @@ class Together {
     String target, {
     String? model,
     bool reset = false,
+    String? effort,
+    bool resetEffort = false,
   }) async {
+    if (effort != null &&
+            (model == null ||
+                !LaunchModel.validEffort(effort) ||
+                resetEffort) ||
+        resetEffort && target == 'dsh') {
+      throw const Issue('这个模型不支持所选思考强度。');
+    }
     if (reset && (model != null || target == 'dsh')) {
       throw const Issue('这个助手不支持重置模型。');
     }
@@ -170,7 +346,11 @@ class Together {
         (target != 'dsh' && !before.available.contains(target))) {
       throw const Issue('请先在电脑上启用这个助手。');
     }
+    final clear = resetEffort || reset && before.effort != null;
     if (before.agent == target &&
+        (clear
+            ? before.effort == null
+            : effort == null || before.effort == effort) &&
         (reset
             ? before.model == null
             : model == null || before.model == model)) {
@@ -178,11 +358,12 @@ class Together {
     }
     final result = await call('commands/execute', {
       'agentId': id,
-      'line': reset
-          ? '/harness $target @native'
-          : model == null
-          ? '/harness $target'
-          : '/harness $target $model',
+      'line': [
+        '/harness',
+        target,
+        if (reset || resetEffort && model == null) '@native' else ?model,
+        if (clear) '@native' else ?effort,
+      ].join(' '),
       'submittedAttachments': <Object>[],
     });
     if (result is! Map ||
@@ -196,6 +377,10 @@ class Together {
         reset && actual.model != null ||
         model != null && actual.model != model) {
       throw const Issue('电脑没有确认这次切换，消息未发送。');
+    }
+    if (clear && actual.effort != null ||
+        effort != null && actual.effort != effort) {
+      throw const Issue('电脑没有确认思考强度，请重新选择。');
     }
     return actual;
   }

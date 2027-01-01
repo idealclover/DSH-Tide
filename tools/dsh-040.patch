@@ -1,0 +1,207 @@
+--- a/packages/dsh_client/lib/src/session_api.dart
++++ b/packages/dsh_client/lib/src/session_api.dart
+@@ -439,21 +439,39 @@
+   Future<List<({String sessionId, String snippet})>> searchSessions(String query) async =>
+       (await searchSessionsPage(query)).items;
+ 
+-  /// `session/search`: the Host's ranked search over current user and
+-  /// assistant message text, one hit per session (best match first) with a
+-  /// plain-text, whitespace-normalized snippet of at most 240 code points.
+-  /// At most 20 hits; [hasMore] when the Host cut the list. Matching is FTS5
+-  /// `unicode61` tokens/phrases, so a CJK query only hits a whole run between
+-  /// punctuation. The index is opt-in on the Host: the stock `dsh web` profile
+-  /// mounts it with `openAt: never` and the call fails with `gateway/internal`
+-  /// ("session search is disabled ..."). An empty or >500-char query is
+-  /// `gateway/bad-request`.
++  /// A Remote bridge translates the original unary search. Direct 0.4 Hosts
++  /// expose only a bounded stream of matches followed by a required done frame.
+   Future<({List<({String sessionId, String snippet})> items, bool hasMore})> searchSessionsPage(String query) async {
+-    final value = asMapOrEmpty(
+-      await rpc.call('session/search', {
++    Map<String, Object?> value;
++    try {
++      value = asMapOrEmpty(await rpc.call('session/search', {
+         'request': {'query': query},
+-      }),
+-    );
++      }));
++    } catch (error) {
++      if (carrier is! DshHttpCarrier || !isRemoteEndpointAbsent(error, 'session/search')) rethrow;
++      final stream = mux.open('session/searchStream', {
++        'request': {'query': query, 'archived': 'include'},
++      });
++      final matches = <Object?>[];
++      Map<String, Object?>? done;
++      try {
++        await for (final item in stream.items) {
++          final frame = asMapOrEmpty(item);
++          if (frame['type'] == 'done' && frame['hasMore'] is bool) {
++            done = frame;
++            break;
++          }
++          if (frame['type'] != 'matches' || frame['items'] is! List) {
++            throw const DshProtocolException('Invalid session search result');
++          }
++          matches.addAll(frame['items'] as List);
++        }
++      } finally {
++        await stream.cancel();
++      }
++      if (done == null) throw const DshProtocolException('Incomplete session search');
++      value = {'items': matches, 'hasMore': done['hasMore']};
++    }
+     final items = asListOrEmpty(value['items'])
+         .map((i) {
+           final item = asMapOrEmpty(i);
+@@ -698,7 +716,7 @@
+   // ---------------------------------------------------------------------------
+   // History and live events
+ 
+-  /// `session/page`: events strictly before [beforeSeq] (when given), or the
++  /// `session/events` (formerly `session/page`): events strictly before [beforeSeq] (when given), or the
+   /// tail page ending exactly at [throughSeq]. [throughSeq] is the newest seq
+   /// you hold (the follow cursor). Omit it for a preview at the current tail.
+   /// Pass the oldest seq you hold as
+@@ -710,17 +728,26 @@
+     int? maxMessages,
+     TurnWindow? turnWindow,
+   }) async {
+-    final value = asMapOrEmpty(
+-      await rpc.call('session/page', {
+-        'request': {
+-          'address': sessionAddressOf(sessionId),
+-          'throughSeq': ?throughSeq,
+-          'beforeSeq': ?beforeSeq,
+-          'maxMessages': ?maxMessages,
+-          if (turnWindow != null) 'turnWindow': turnWindow.toJson(),
+-        },
+-      }),
+-    );
++    final args = {
++      'request': {
++        'address': sessionAddressOf(sessionId),
++        'throughSeq': ?throughSeq,
++        'beforeSeq': ?beforeSeq,
++        'maxMessages': ?maxMessages,
++        if (turnWindow != null) 'turnWindow': turnWindow.toJson(),
++      },
++    };
++    // Remote 0.6.13 advertises session/page and translates it on the Host.
++    final endpoint = carrier is DshHttpCarrier || !supportsEndpoint('session/page') ? 'session/events' : 'session/page';
++    Map<String, Object?> value;
++    try {
++      value = asMapOrEmpty(await rpc.call(endpoint, args));
++    } catch (error) {
++      if (endpoint == 'session/page' || !isRemoteEndpointAbsent(error, endpoint) || !supportsEndpoint('session/page')) {
++        rethrow;
++      }
++      value = asMapOrEmpty(await rpc.call('session/page', args));
++    }
+     return HistoryPage(
+       asListOrEmpty(
+         value['records'],
+--- a/packages/dsh_client/lib/src/files_api.dart
++++ b/packages/dsh_client/lib/src/files_api.dart
+@@ -26,16 +26,20 @@
+ 
+ /// One regular file as the Host sees it (`workspaceFiles/stat`).
+ class DshFileStat {
+-  const DshFileStat({required this.absolutePath, required this.version, this.bytes});
+-
+-  factory DshFileStat.fromJson(Object? json) {
++  const DshFileStat({required this.absolutePath, required this.version, this.bytes, this.location});
++
++  factory DshFileStat.fromJson(Object? json, {Map<String, String>? location}) {
+     final map = asMapOrEmpty(json);
+     return DshFileStat(
+       absolutePath: asString(map['absolutePath']) ?? '',
+       version: asString(map['version']) ?? '',
+       bytes: asInt(map['bytes']),
++      location: location,
+     );
+   }
++
++  /// 0.4 direct Hosts require the same execution host and path for all windows.
++  final Map<String, String>? location;
+ 
+   /// Symlinks resolved, in the Host's execution world.
+   final String absolutePath;
+@@ -63,12 +67,44 @@
+   });
+ }
+ 
++final _locationRequired = Expando<bool>();
++
+ extension DshFilesApi on DshClient {
+   /// `workspaceFiles/stat`: [path] absolute or relative to the Session's
+-  /// working directory; files outside the workspace are allowed.
++  /// working directory. The Host decides which roots and execution hosts are accessible.
+   Future<DshFileStat> statFile(String sessionId, String path) async {
+-    final value = await rpc.call('workspaceFiles/stat', {'workspaceFileScopeId': sessionId, 'path': path});
+-    return DshFileStat.fromJson(value);
++    // Remote performs its own scope check and adapts path to location. Never
++    // reinterpret a permission or missing-file error as a protocol mismatch.
++    const endpoint = 'workspaceFiles/stat';
++    if (_locationRequired[this] != true) {
++      try {
++        return DshFileStat.fromJson(await rpc.call(endpoint, {'workspaceFileScopeId': sessionId, 'path': path}));
++      } on DshRemoteException catch (e) {
++        if (carrier is! DshHttpCarrier || e.code != 'gateway/arguments-invalid' || !e.message.contains('"location"')) {
++          rethrow;
++        }
++        _locationRequired[this] = true;
++      }
++    }
++    final values = (await projections(sessionId))?.values;
++    final host = asMapOrEmpty(values?['workingDirectoryHost']);
++    final hostId = asString(host['id']);
++    if (values?['workingDirectoryHost'] != null && (hostId == null || hostId.isEmpty)) {
++      throw const DshProtocolException('Missing workspace execution host');
++    }
++    final cwd = hostId == null ? asString(values?['workingDirectory']) : asString(host['cwd']);
++    final absolute = RegExp(r'^(?:/|[A-Za-z]:[\\/]|\\\\)');
++    if (!absolute.hasMatch(path) && (cwd == null || !absolute.hasMatch(cwd))) {
++      throw const DshProtocolException('No absolute session directory for this file');
++    }
++    final separator = cwd != null && cwd.contains(r'\') && !cwd.startsWith('/') ? r'\' : '/';
++    final joiner = cwd?.endsWith(separator) == true ? '' : separator;
++    final location = {
++      'path': absolute.hasMatch(path) ? path : '$cwd$joiner$path',
++      'hostId': ?hostId,
++    };
++    final value = await rpc.call(endpoint, {'workspaceFileScopeId': sessionId, 'location': location});
++    return DshFileStat.fromJson(value, location: Map.unmodifiable(location));
+   }
+ 
+   /// Whether [url] is served by this client's own engine, over HTTP.
+@@ -158,12 +194,13 @@
+         maxBytes,
+         total,
+         stat.version.isEmpty ? null : stat.version,
++        stat.location,
+       );
+     } on DshProtocolException {
+       // An HTTP answer this client cannot decode: the plain file route, if
+       // nothing has been handed out yet.
+       final carrier = this.carrier;
+-      if (carrier is! DshHttpCarrier || delivered > 0) rethrow;
++      if (carrier is! DshHttpCarrier || delivered > 0 || stat.location != null) rethrow;
+       final bytes = await _readWhole(carrier, stat.absolutePath.isEmpty ? path : stat.absolutePath, path, maxBytes);
+       await onChunk(bytes);
+       onProgress?.call(bytes.length, total ?? bytes.length);
+@@ -202,13 +239,14 @@
+     int? maxBytes,
+     int? total,
+     String? expectedVersion,
++    Map<String, String>? location,
+   ) async {
+     var offset = 0;
+     while (true) {
+       final value = asMapOrEmpty(
+         await rpc.call('workspaceFiles/readBytes', {
+           'workspaceFileScopeId': sessionId,
+-          'path': path,
++          if (location != null) 'location': location else 'path': path,
+           'options': {
+             'range': {'offset': offset, 'length': fileWindowBytes},
+           },

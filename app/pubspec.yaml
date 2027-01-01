@@ -1,7 +1,7 @@
 name: dsh_tide
 description: 潮信 · DSH-Tide · DSH 的轻量移动客户端
 publish_to: none
-version: 0.6.0+12
+version: 0.10.15+33
 environment:
   sdk: ^3.9.0
 dependencies:
@@ -10,6 +10,7 @@ dependencies:
   flutter_localizations:
     sdk: flutter
   crypto: ^3.0.6
+  cryptography: ^2.9.0
   dsh_remote:
     path: ../packages/dsh_remote
   flutter_webrtc: 1.6.3
@@ -20,6 +21,8 @@ dependencies:
   mobile_scanner: 7.1.4
   cupertino_icons: ^1.0.8
   flutter_markdown_plus: ^1.0.3
+  markdown: ^7.4.0
+  mermaid_flowchart: 0.1.1
   url_launcher: ^6.3.1
 dev_dependencies:
   flutter_test:

@@ -19,6 +19,7 @@ import '../protocol/control.dart' show maxRemoteCapabilityEntries, terminalConne
 import '../pairing/device_pairing.dart';
 import '../server/server_api.dart';
 import '../state.dart';
+import '../transport/direct_upgrade.dart';
 import '../transport/peer_connection.dart';
 import '../transport/relay_transport.dart';
 import '../transport/transport.dart';
@@ -382,6 +383,7 @@ class RemoteAccount {
     this.controlTracer,
     this.peerConnector,
     this.preferredTransports,
+    this.allowLanRetry,
     this.onDirectFallback,
     this.compactHistory = false,
     this.directTimeout = const Duration(seconds: 8),
@@ -417,6 +419,9 @@ class RemoteAccount {
   /// Optional native network hint. Actual selection still requires a working
   /// ICE pair. Exceptions or a stalled hint retain automatic defaults.
   Future<List<RemoteTransportMode>> Function()? preferredTransports;
+
+  /// Permit one short foreground-only reconnect to a recently verified LAN.
+  bool Function()? allowLanRetry;
 
   /// Payload-free fallback code ([RemoteNetworkFallbackReason.name]), never
   /// raw native exception text, SDP or candidate addresses.
@@ -456,8 +461,29 @@ class RemoteAccount {
   final Map<String, Future<void>> _retiring = {};
   bool _closed = false;
   final Map<String, DateTime> _directCooldown = {};
+  final Map<String, DateTime> _retryLanUntil = {};
+  final Map<String, DateTime> _lastLanRetry = {};
   final Map<String, DateTime> _turnCooldown = {};
   final Map<String, String> _networkHints = {};
+  int _networkEpoch = 0;
+
+  /// A platform network change is stronger than a preferred transport hint:
+  /// two different Wi-Fi networks can have exactly the same preferences.
+  void networkChanged() {
+    if (_closed) return;
+    _networkEpoch++;
+    _directCooldown.clear();
+    _turnCooldown.clear();
+    _retryLanUntil.clear();
+    _lastLanRetry.clear();
+    _networkHints.clear();
+    for (final connection in _connections.values) {
+      connection.carrier.pathMemory = PathMemory(
+        handover: connection.carrier.capabilities.contains(DirectUpgrade.capability),
+      );
+      connection.carrier.retryPending(networkChanged: true);
+    }
+  }
   final StreamController<RemoteConnectionState> _connectionStates = StreamController.broadcast();
 
   String get _identityKey => 'dsh_remote.v1.$_scope.identity';
@@ -1259,7 +1285,9 @@ class RemoteAccount {
     late final RemoteTunnelCarrier carrier;
     carrier = RemoteTunnelCarrier(
       hostId: host.id,
-      open: (last) => _openHostSession(host, last, confirmNewHost, historyMode, () => carrier.isClosed, carrier.states),
+      open: (last, dial) => _openHostSession(
+        host, last, confirmNewHost, historyMode, () => carrier.isClosed || dial.cancelled, dial,
+      ),
       healthInterval: healthInterval,
       healthTimeout: healthTimeout,
       tracer: tracer,
@@ -1311,7 +1339,7 @@ class RemoteAccount {
     HostTrustPrompt? confirm,
     _HistoryMode historyMode,
     bool Function() isCancelled,
-    Stream<RemoteConnectionState> ownerStates,
+    RemoteOpenAttempt dial,
   ) async {
     final identity = _identity;
     final credentials = _credentials;
@@ -1323,7 +1351,7 @@ class RemoteAccount {
     final route = _GatewayRoute(this, credentials, host.id);
     bool cancelled() => isCancelled() || _identity != identity || _credentials?.account != credentials.account;
     try {
-      return await _openHostSessionOnce(host, previous, confirm, historyMode, cancelled, ownerStates, identity, route);
+      return await _openHostSessionOnce(host, previous, confirm, historyMode, cancelled, dial, identity, route);
     } on Object catch (error) {
       final exception = _asConnectException(error);
       // A dead cached gateway may never send a migration hint. Let the mux
@@ -1339,7 +1367,7 @@ class RemoteAccount {
     HostTrustPrompt? confirm,
     _HistoryMode historyMode,
     bool Function() isCancelled,
-    Stream<RemoteConnectionState> ownerStates,
+    RemoteOpenAttempt dial,
     _Identity identity,
     _GatewayRoute route,
   ) async {
@@ -1363,7 +1391,17 @@ class RemoteAccount {
     if (peer.online == false) {
       throw const RemoteConnectException(RemoteFailure('HOST_OFFLINE', 'The Host is offline.', retryable: true));
     }
-    final hostKey = await _checkPin(host, peer, confirm);
+    if (isCancelled()) {
+      throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+    }
+    final String hostKey;
+    dial.waitingForTrust = true;
+    try {
+      hostKey = await _checkPin(host, peer, confirm);
+    } finally {
+      dial.waitingForTrust = false;
+    }
+    final networkEpoch = _networkEpoch;
     // Exclude a first-use trust prompt's human response time.
     final setup = Stopwatch()..start();
 
@@ -1376,11 +1414,11 @@ class RemoteAccount {
         });
     _TransportSelection selection;
     try {
-      selection = await _connectTransport(token, route, isCancelled);
+      selection = await _connectTransport(token, route, isCancelled, dial);
     } on RemoteTransportException catch (error) {
-      if (error.code != 'AUTH_INVALID' && error.code != 'TOKEN_EXPIRED') rethrow;
+      if (isCancelled() || (error.code != 'AUTH_INVALID' && error.code != 'TOKEN_EXPIRED')) rethrow;
       token = await accessToken(forceRefresh: true);
-      selection = await _connectTransport(token, route, isCancelled);
+      selection = await _connectTransport(token, route, isCancelled, dial);
     }
     final transport = selection.transport;
     if (isCancelled()) {
@@ -1402,15 +1440,27 @@ class RemoteAccount {
       throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
     }
     final rpc = RemoteRpcClient(channel);
+    RemoteTransportMode? upgradedMode;
+    Duration? upgradedRtt;
+    RemotePeerNetworkInfo? upgradedNetwork;
     // A failed live carrier needs a fresh Noise session on a different path.
     // Cooldowns are short, account-local hints; no candidate or token is kept.
     unawaited(
       rpc.done.then((reason) {
-        if (!reason.retryable || isCancelled() || !route.isCurrent || route.migrated) return;
+        if (!reason.retryable || networkEpoch != _networkEpoch ||
+            isCancelled() || !route.isCurrent || route.migrated) return;
         final until = DateTime.now().add(const Duration(seconds: 45));
-        switch (transport is WebRtcTransport ? transport.actualMode ?? transport.mode : transport.mode) {
-          case RemoteTransportMode.lan || RemoteTransportMode.p2p:
+        switch (upgradedMode ?? (transport is WebRtcTransport ? transport.actualMode ?? transport.mode : transport.mode)) {
+          case RemoteTransportMode.lan:
             _directCooldown[host.id] = until;
+            _retryLanUntil[host.id] = until;
+          case RemoteTransportMode.p2p:
+            if (upgradedMode == RemoteTransportMode.p2p ||
+                (transport is WebRtcTransport && transport.actualMode == RemoteTransportMode.p2p)) {
+              _connections[host.id]?.carrier.pathMemory.quickRecovery();
+            }
+            _directCooldown[host.id] = until;
+            _retryLanUntil.remove(host.id);
           case RemoteTransportMode.turn:
             _directCooldown[host.id] = until;
             _turnCooldown[host.id] = until;
@@ -1420,22 +1470,21 @@ class RemoteAccount {
       }),
     );
 
-    // Until the carrier installs this session, its close must retire Noise/lease
-    // even while a capability RPC is pending. The finally releases this handoff.
-    final ownerSub = ownerStates.listen((state) {
-      if (state.phase == RemoteConnectionPhase.closed) unawaited(rpc.close());
-    }, onDone: () => unawaited(rpc.close()));
+    // Retiring an in-flight capability probe closes only its own session.
+    dial.onCancel(() => unawaited(rpc.close()));
     // 4. Capability probe: the first RPC must be harness.transport.describe.
     var probingCapabilities = true;
     try {
       // Recovery may keep this Noise session only after the RPC receiver exists.
       if (transport is LeaseAwareTransport) transport.markSecureReady();
+      final probe = Stopwatch()..start();
       final description = asMap(
         await rpc.call('harness.transport.describe', const <String, Object?>{}, timeout: const Duration(seconds: 10)),
       );
       if (isCancelled()) {
         throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
       }
+      probe.stop();
       probingCapabilities = false;
       final raw = description?['capabilities'];
       if (raw is! List ||
@@ -1503,11 +1552,11 @@ class RemoteAccount {
       if (!rpc.isClosed) route.remember();
       RemoteNetworkDiagnostics snapshot() => RemoteNetworkDiagnostics(
         gatewayLane: route.gateway == serverUrl ? RemoteGatewayLane.primary : RemoteGatewayLane.other,
-        transportMode: transport is WebRtcTransport ? transport.actualMode : transport.mode,
+        transportMode: upgradedMode ?? (transport is WebRtcTransport ? transport.actualMode : transport.mode),
         connectionDuration: setup.elapsed,
-        roundTripTime: transport is WebRtcTransport ? transport.roundTripTime : null,
-        peerNetwork: transport is WebRtcTransport ? transport.peerNetwork : null,
-        fallbackReason:
+        roundTripTime: upgradedMode != null ? upgradedRtt : (transport is WebRtcTransport ? transport.roundTripTime : null),
+        peerNetwork: upgradedMode != null ? upgradedNetwork : (transport is WebRtcTransport ? transport.peerNetwork : null),
+        fallbackReason: upgradedMode != null ? null :
             selection.fallbackReason ??
             (transport is WebRtcTransport && transport.actualMode == null
                 ? RemoteNetworkFallbackReason.pathUnverified
@@ -1517,8 +1566,26 @@ class RemoteAccount {
       final describe = description!;
       final hasDsh = v3 && !capabilities.contains('dshgo.agents-only.v1') && describe['hasDsh'] != false;
       final gatewayId = asString(describe['gatewayId']);
+      final connector = peerConnector;
+      final upgrade = connector != null && capabilities.contains(DirectUpgrade.capability) && channel.canUpgrade
+          ? DirectUpgrade(
+              rpc: rpc,
+              connector: connector,
+              current: () => !isCancelled() && !rpc.isClosed && route.isCurrent && !route.migrated && peerConnector != null,
+              getIce: () => _withToken((t) => api.turnCredentials(t, channel.info.connectionId, gateway: route.gateway)),
+              promoted: (mode, rtt, network) {
+                upgradedMode = mode;
+                upgradedRtt = rtt;
+                upgradedNetwork = network;
+                _directCooldown.remove(host.id);
+                _turnCooldown.remove(host.id);
+              },
+            )
+          : null;
       return RemoteHostSession(
         rpc: rpc,
+        directUpgrade: upgrade,
+        openingResponse: networkEpoch == _networkEpoch ? probe.elapsed : null,
         // api.device was fetched and pin-checked for this exact opening.
         // Do not fall back to host.harnessVersion (a stale listing).
         harnessVersion: peer.harnessVersion ?? asString(describe['harnessVersion']),
@@ -1529,7 +1596,7 @@ class RemoteAccount {
         transport: transport.mode.name,
         networkDiagnostics: snapshot(),
         inspectNetwork: () async {
-          if (transport is WebRtcTransport) await transport.inspectNetwork();
+          if (upgradedMode == null && transport is WebRtcTransport) await transport.inspectNetwork();
           return snapshot();
         },
       );
@@ -1552,8 +1619,6 @@ class RemoteAccount {
     } on Object {
       await rpc.close();
       rethrow;
-    } finally {
-      await ownerSub.cancel();
     }
   }
 
@@ -1561,12 +1626,14 @@ class RemoteAccount {
   /// tunnel). An unopened RTC failure can select Relay on that same tunnel.
   /// Noise starts only after selection. Recent failures skip the bad path
   /// for 45 seconds; a changed native network hint clears that cooldown.
-  Future<_TransportSelection> _connectTransport(String token, _GatewayRoute route, bool Function() isCancelled) async {
+  Future<_TransportSelection> _connectTransport(
+    String token, _GatewayRoute route, bool Function() isCancelled, RemoteOpenAttempt dial,
+  ) async {
     final hostId = route.hostId;
     final connector = peerConnector;
     if (connector == null) {
       return _TransportSelection(
-        await _connectRelay(token, route, isCancelled: isCancelled),
+        await _connectRelay(token, route, dial, isCancelled: isCancelled),
         RemoteNetworkFallbackReason.webrtcUnavailable,
       );
     }
@@ -1577,6 +1644,9 @@ class RemoteAccount {
     } on Object {
       // Native connectivity can be unavailable during startup.
     }
+    if (isCancelled()) {
+      throw const RemoteTransportException('CLIENT_CLOSED', 'The connection owner closed.', retryable: false);
+    }
     preferred = [...preferred.where((p) => p != RemoteTransportMode.relay), RemoteTransportMode.relay];
     final hintKey = preferred.map((p) => p.name).join(',');
     final oldHint = _networkHints[hostId];
@@ -1586,7 +1656,13 @@ class RemoteAccount {
       _turnCooldown.remove(hostId);
     }
     final now = DateTime.now();
-    final skipDirect = _directCooldown[hostId]?.isAfter(now) ?? false;
+    final cooling = _directCooldown[hostId]?.isAfter(now) ?? false;
+    final retryLan = cooling &&
+        (_retryLanUntil.remove(hostId)?.isAfter(now) ?? false) &&
+        allowLanRetry?.call() == true &&
+        (_lastLanRetry[hostId] == null || now.difference(_lastLanRetry[hostId]!) >= const Duration(seconds: 30));
+    if (retryLan) _lastLanRetry[hostId] = now;
+    final skipDirect = cooling && !retryLan;
     final skipTurn = _turnCooldown[hostId]?.isAfter(now) ?? false;
     RemoteNetworkFallbackReason? reason = skipDirect ? RemoteNetworkFallbackReason.directRecentlyFailed : null;
     var wantDirect = !skipDirect && preferred.any((p) => p == RemoteTransportMode.lan || p == RemoteTransportMode.p2p);
@@ -1595,10 +1671,20 @@ class RemoteAccount {
     // lookup must not suppress that separately authorized attempt.
     Future<List<RemoteIceServer>> fetchIce(String id) => api.turnCredentials(token, id, gateway: route.gateway);
 
-    if (!wantDirect && !wantTurn) {
-      return _TransportSelection(await _connectRelay(token, route, isCancelled: isCancelled), reason);
+    // Cooldown suppresses blocking ICE on the reconnect path, not the
+    // capabilities needed for a subsequent in-band attempt on that session.
+    Future<RelayTransport> relayNow() async {
+      final relay = await _connectRelay(token, route, dial, direct: true, preferred: preferred, isCancelled: isCancelled);
+      try {
+        if (relay.directTransports.isNotEmpty) await relay.selectRelay();
+        return relay;
+      } on Object {
+        await relay.close();
+        rethrow;
+      }
     }
-    var control = await _connectRelay(token, route, direct: true, preferred: preferred, isCancelled: isCancelled);
+    if (!wantDirect && !wantTurn) return _TransportSelection(await relayNow(), reason);
+    var control = await _connectRelay(token, route, dial, direct: true, preferred: preferred, isCancelled: isCancelled);
     if (control.directTransports.isEmpty) {
       return _TransportSelection(control, RemoteNetworkFallbackReason.webrtcUnavailable);
     }
@@ -1608,17 +1694,27 @@ class RemoteAccount {
       var directFailed = false;
       var dataChannelOpened = false;
       if (wantDirect) {
+        final memory = _connections[hostId]?.carrier.pathMemory;
+        // A bounded first try only when the old Host supported in-band
+        // promotion and this new tunnel really has a Relay fallback.
+        final shortTrial = control.canUseRelay && memory?.takeHandover() == true;
         try {
           final rtc = await WebRtcTransport.negotiate(
             control: control,
             connector: connector,
             iceServers: fetchIce,
             timeout: directTimeout,
-            iceServersTimeout: iceServersTimeout,
+            iceServersTimeout: retryLan ? const Duration(milliseconds: 600) : iceServersTimeout,
+            fastLan: retryLan,
+            handoverLimit: shortTrial ? const Duration(milliseconds: 650) : null,
           );
+          _directCooldown.remove(hostId);
+          _retryLanUntil.remove(hostId);
           return _TransportSelection(rtc, reason);
         } on WebRtcUnavailable catch (error) {
+          if (isCancelled()) rethrow;
           directFailed = true;
+          if (shortTrial && error.timedOut) memory?.quickRecovery();
           dataChannelOpened = error.dataChannelOpened;
           reason = error.timedOut
               ? RemoteNetworkFallbackReason.directTimeout
@@ -1636,8 +1732,9 @@ class RemoteAccount {
           control = await _connectRelay(
             token,
             route,
+            dial,
             direct: true,
-            preferred: const [RemoteTransportMode.turn, RemoteTransportMode.relay],
+            preferred: preferred,
             isCancelled: isCancelled,
           );
           if (control.directTransports.isEmpty) return _TransportSelection(control, reason);
@@ -1653,6 +1750,7 @@ class RemoteAccount {
           );
           return _TransportSelection(rtc, reason);
         } on WebRtcUnavailable catch (error) {
+          if (isCancelled()) rethrow;
           dataChannelOpened = error.dataChannelOpened;
           if (error.turnUnavailable) {
             reason ??= RemoteNetworkFallbackReason.turnUnavailable;
@@ -1672,7 +1770,7 @@ class RemoteAccount {
       if (dataChannelOpened && control.canUseRelay) {
         // The Host already selected RTC and drops this tunnel when its peer closes.
         await control.close();
-        control = await _connectRelay(token, route, isCancelled: isCancelled);
+        control = await relayNow();
       } else {
         await control.selectRelay();
       }
@@ -1693,7 +1791,8 @@ class RemoteAccount {
 
   Future<RelayTransport> _connectRelay(
     String token,
-    _GatewayRoute route, {
+    _GatewayRoute route,
+    RemoteOpenAttempt dial, {
     required bool Function() isCancelled,
     bool direct = false,
     List<RemoteTransportMode>? preferred,
@@ -1714,6 +1813,7 @@ class RemoteAccount {
     clientVersion: clientVersion,
     connector: _socketConnector,
     isCancelled: isCancelled,
+    onOpening: dial.onCancel,
     tracer: controlTracer,
     offerDirect: direct,
     preferredTransports: preferred,

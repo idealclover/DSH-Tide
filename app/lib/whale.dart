@@ -60,11 +60,43 @@ class SwimmingWhale extends CustomPainter {
     droplet(.055, _Mark.rightDrop);
     canvas.restore();
 
-    canvas.translate(50, 79 + 1.6 * math.sin(phase + .4) - 3 * dive);
-    canvas.rotate(.022 * math.cos(phase));
-    canvas.translate(-50, -79);
-    _Mark.foam(canvas);
-    _Mark.tide(canvas);
+    // The same two Béziers as G3. The lip leads the deeper water a touch.
+    // Keep endpoints outside the clip so that the corners stay submerged.
+    void swell(double lag, bool foam) {
+      final a = phase / 2 - lag;
+      final x = 8.0 * math.sin(a);
+      final lift = 1.55 * math.sin(phase + .4 - lag) - 3 * dive;
+      final curl = 3.8 * math.cos(a) + 1.6 * dip;
+      final y = (foam ? 74.0 : 79.0) + lift;
+      canvas.drawPath(
+        Path()
+          ..moveTo(-4, y + curl * .52)
+          ..cubicTo(
+            24 + x,
+            y - 6 + curl,
+            43 + x,
+            y + (foam ? 15.75 : 17.5) - curl,
+            73 + x,
+            y + 1 - curl * .55,
+          )
+          ..cubicTo(
+            87 + x,
+            y - 6 - curl * .35,
+            98 + x,
+            y - 6 + curl * .4,
+            110,
+            y - 3 + curl * .52,
+          )
+          ..lineTo(110, 106)
+          ..lineTo(-4, 106)
+          ..close(),
+        Paint()
+          ..color = foam ? const Color(0xfffdfffc) : const Color(0xff79e5d7),
+      );
+    }
+
+    swell(0, true);
+    swell(.24, false);
   }
 
   @override

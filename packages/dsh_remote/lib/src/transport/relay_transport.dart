@@ -73,7 +73,7 @@ typedef ControlTracer = void Function(String direction, JsonMap frame);
 /// modern Servers allow multiple concurrent client Control sockets for
 /// distinct Hosts (while replacing a Host's own duplicate socket or an older
 /// connection to the same Host with `CONNECTION_REPLACED`, close code 4003).
-class RelayTransport implements LeaseAwareTransport {
+class RelayTransport implements UpgradeSource {
   RelayTransport._(
     this._socket,
     this._deviceId,
@@ -111,6 +111,7 @@ class RelayTransport implements LeaseAwareTransport {
     Duration timeout = const Duration(seconds: 10),
     ControlSocketConnector? connector,
     bool Function()? isCancelled,
+    void Function(void Function() cancel)? onOpening,
     ControlTracer? tracer,
     bool offerDirect = false,
     List<RemoteTransportMode>? preferredTransports,
@@ -166,6 +167,9 @@ class RelayTransport implements LeaseAwareTransport {
       isCancelled,
     );
     try {
+      onOpening?.call(() => transport._fail(
+        const RemoteTransportClosed('CLIENT_CLOSED', 'Connection attempt retired.', retryable: false),
+      ));
       await transport._open(accessToken).timeout(timeout);
       transport._ready = null;
       if (transport.directTransports.isEmpty) await transport.selectRelay();
@@ -179,6 +183,8 @@ class RelayTransport implements LeaseAwareTransport {
     }
   }
 
+  // A relay-only client cannot retire its data sockets for a direct leg.
+  // Keep paired relay recovery available to it.
   static const List<String> _relayOffered = [
     relayResumeCapability,
     'transport.relay',
@@ -186,8 +192,10 @@ class RelayTransport implements LeaseAwareTransport {
     gatewayDiscoveryCapability,
   ];
   static const List<String> _directOffered = [
+    // An in-band upgrade closes both original relay data sockets. The
+    // node-bound relay lease cannot migrate with it. Negotiate this before
+    // either endpoint obtains a ticket, never abandon an existing lease.
     webRtcResumeCapability,
-    relayResumeCapability,
     'transport.lan',
     'transport.p2p',
     'transport.turn',
@@ -232,6 +240,32 @@ class RelayTransport implements LeaseAwareTransport {
   String? _relayRecoveryTicket;
   ControlLease? _lease;
   bool Function()? _webRtcAlive;
+  bool Function()? _replacementAlive;
+
+  @override
+  bool get permitsDirect => !_closed && _controlReady &&
+      (_direct.contains('lan') || _direct.contains('p2p'));
+
+  // The original lease/ticket is tied to this tunnel. Retire only the data
+  // socket, including a remote detach racing the drain acknowledgement.
+  @override
+  void beginDrain(bool Function() replacementAlive) => _replacementAlive = replacementAlive;
+
+  @override
+  void finishDrain() {
+    final data = _data;
+    _data = null;
+    _dataReady = false;
+    unawaited(data?.close(1000).catchError((Object _) {}));
+  }
+
+  void _dataLost(RemoteTransportClosed reason) {
+    if (_replacementAlive?.call() == true) {
+      finishDrain();
+    } else {
+      _fail(reason);
+    }
+  }
 
   /// Relay node data socket, once assigned.
   WebSocket? _data;
@@ -605,12 +639,12 @@ class RelayTransport implements LeaseAwareTransport {
       },
       onError: (Object _) {
         if (identical(_data, socket)) {
-          _fail(const RemoteTransportClosed('CONNECTION_FAILED', 'Relay data socket failed.'));
+          _dataLost(const RemoteTransportClosed('CONNECTION_FAILED', 'Relay data socket failed.'));
         }
       },
       onDone: () {
         if (identical(_data, socket)) {
-          _fail(RemoteTransportClosed('CONNECTION_FAILED', 'Relay data socket closed.', closeCode: socket.closeCode));
+          _dataLost(RemoteTransportClosed('CONNECTION_FAILED', 'Relay data socket closed.', closeCode: socket.closeCode));
         }
       },
       cancelOnError: true,
@@ -664,7 +698,7 @@ class RelayTransport implements LeaseAwareTransport {
         final opening = _dataOpening;
         if (opening != null && !opening.isCompleted) opening.complete();
       case 'relay.detach':
-        _fail(const RemoteTransportClosed('CONNECTION_FAILED', 'The Host detached from the Relay node.'));
+        _dataLost(const RemoteTransportClosed('CONNECTION_FAILED', 'The Host detached from the Relay node.'));
       case 'ping':
         _sendData('pong', p);
       case 'relay':
@@ -714,7 +748,7 @@ class RelayTransport implements LeaseAwareTransport {
   /// provisional failed attempt never registers a recoverable data plane.
   void confirmWebRtcDataPlane(bool Function() isAlive) => _webRtcAlive = isAlive;
 
-  bool get _dataPlaneAlive => _webRtcAlive?.call() ?? (_dataReady && _data?.readyState == WebSocket.open);
+  bool get _dataPlaneAlive => _replacementAlive?.call() ?? _webRtcAlive?.call() ?? (_dataReady && _data?.readyState == WebSocket.open);
 
   @override
   void markSecureReady() {
@@ -958,6 +992,7 @@ class RelayTransport implements LeaseAwareTransport {
     _relayRecoveryTicket = null;
     _relayAssignment = null;
     _webRtcAlive = null;
+    _replacementAlive = null;
     _dataReady = false;
     _backlog.clear();
     final data = _data;

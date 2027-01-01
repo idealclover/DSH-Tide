@@ -18,7 +18,10 @@ export function attachmentInput(v) {
 }
 
 async function reference(ctx, req, signal) {
-  const page = await ctx.sessionController.page({
+  // DSH 0.4 renamed the passive history reader. Never retry a denied read.
+  const controller = ctx.sessionController
+  const events = controller.events ?? controller.page
+  const page = await events.call(controller, {
     address: { kind: 'session', sessionId: req.sessionId },
     throughSeq: req.seq,
     maxMessages: 1,

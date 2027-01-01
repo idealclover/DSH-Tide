@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
+import android.os.Build
 import android.net.ConnectivityManager
 import android.net.Network
 import android.provider.OpenableColumns
@@ -21,6 +22,19 @@ import java.io.File
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
+    private var notices: TideNotifications? = null
+    private var updates: TideUpdates? = null
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        notices?.receive(intent)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        if (requestCode == TideNotifications.REQUEST) notices?.answered()
+        else super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
     private val io = Executors.newSingleThreadExecutor()
     private val saveRequest = 0x715
     private val pickRequest = 0x716
@@ -30,6 +44,8 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
+        notices = TideNotifications(this, engine.dartExecutor.binaryMessenger)
+        updates = TideUpdates(this, engine.dartExecutor.binaryMessenger, io)
         val network = MethodChannel(engine.dartExecutor.binaryMessenger, "cn.idealclover.tide/network")
         watcher = object : ConnectivityManager.NetworkCallback() {
             private var previous: Network? = null
@@ -62,13 +78,26 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     val file = File(requireNotNull(call.argument<String>("path"))).canonicalFile
-                    require(file.isFile && file.parentFile?.parentFile == File(cacheDir, "tide-files").canonicalFile)
+                    require(file.parentFile?.parentFile == File(cacheDir, "tide-files").canonicalFile)
+                    val key = call.argument<String>("key")
+                    require(key == null || key.matches(Regex("[a-f0-9]{64}")))
+                    if (call.method == "restoreDownload") {
+                        require(key != null && file.parentFile!!.name.startsWith("read-") && !file.exists())
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) result.success(false)
+                        else background(result) { TideDownloads(applicationContext).restore(key, file) }
+                        return@setMethodCallHandler
+                    }
+                    require(file.isFile)
                     val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
                         ?: when (file.extension.lowercase()) {
                             "md", "log", "yaml", "dart" -> "text/plain"
                             else -> "application/octet-stream"
                         }
                     when (call.method) {
+                        "download" -> {
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) result.success(null)
+                            else background(result) { TideDownloads(applicationContext).save(key, file, mime) }
+                        }
                         "save" -> {
                             if (pending != null) {
                                 result.error("busy", null, null)
@@ -145,6 +174,10 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("FlutterActivity dispatches plugin results here")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == TideUpdates.PERMISSION) {
+            updates?.settingsReturned()
+            return
+        }
         if (requestCode == pickRequest) {
             val result = picking ?: return
             picking = null
@@ -205,6 +238,7 @@ class MainActivity : FlutterActivity() {
         picking = null
         pending?.second?.success(false)
         pending = null
+        updates?.dispose()
         io.shutdown()
         super.onDestroy()
     }
